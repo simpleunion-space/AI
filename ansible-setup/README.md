@@ -1,9 +1,10 @@
 # ansible-setup
 
-Самостоятельный Ansible-модуль. По inventory задаёт hostname (когда он указан)
-и создаёт на всех перечисленных хостах четыре системные учётные записи.
+Ansible-модуль задаёт hostname, если он указан, и настраивает системные
+учётные записи по inventory.
 
-На примере ansible-setup\inventories\example\inventory.yaml:
+В [примере inventory](inventories/example/inventory.yaml) настроены четыре
+учётные записи.
 
 | Аккаунт | UID:GID     | Shell     | SSH-ключ | sudo                 | Пароль                                             |
 |---------|-------------|-----------|----------|----------------------|----------------------------------------------------|
@@ -33,14 +34,16 @@ ansible-setup/
 ├── playbook.yml
 ├── requirements.txt        # Python-зависимости control node
 ├── roles/
-│   └── accounts/          # общая для всех inventory роль
-│       ├── defaults/main.yml
-│       └── tasks/main.yml
+│   ├── accounts/          # общая для всех inventory роль
+│   │   ├── defaults/main.yml
+│   │   └── tasks/main.yml
 │   └── system/             # необязательная настройка hostname
 │       ├── defaults/main.yml
 │       └── tasks/main.yml
 └── inventories/
-    └── <name>/             # один каталог на площадку/проект
+    ├── example/
+    │   └── inventory.yaml  # пример в Git
+    └── <name>/             # локальный каталог площадки
         ├── inventory.yaml
         └── group_vars/
             └── all.yml     # реальные UID/GID/ключи для этой площадки
@@ -70,5 +73,5 @@ ansible-playbook -i inventories/<name>/inventory.yaml playbook.yml              
 Создайте или используйте локальный `inventories/<name>/inventory.yaml`. Добавьте
 разные `ansible_user` и `ansible_password` под каждым host, а чувствительные
 значения из `accounts_list`, включая `password_plaintext`, храните только там.
-Файлы под `inventories/` намеренно игнорируются Git, поэтому учётные данные не
-попадут в репозиторий.
+Пример `inventories/example/inventory.yaml` хранится в Git. Рабочие inventory
+в отдельных каталогах под `inventories/` Git игнорирует.

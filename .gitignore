@@ -14,80 +14,25 @@ Desktop.ini
 .claude
 .opencode
 
-### AI files
-
-
-### Build system directories
-.gradle
-
-### Build system files
-
-
 ### IDE directories
-.vs
 .vscode
 .idea
 .devcontainer
 
-### IDE files
-
-
-### VCS directories
-
-
-### VCS files
-
-
-### DEV directories
-.docusaurus
+### Python
+.venv/
 __pycache__
-node_modules
-.pnpm-store
-
-### DEV files
-*.suo
-*.user
-*.userprefs
 *.py[cod]
 
-### TESTS directories
-TestResults
-
-### TESTS files
-
-
-### Ansible directories
-.ansible
-
-### Ansible files
-*.retry
-
-### Unity directories
-[Ll]ibrary
-[Uu]ser[Ss]ettings
-
-### Unity files
-*.unityproj
-*.unitypackage
-*.pidb.meta
-*.pdb.meta
-*.mdb.meta
-*.apk
-*.aab
-*.app
-crashlytics-build.properties
+### Node.js
+node_modules
 
 ### Temp directories
+/.tmp/
 .utmp
 [Tt]mp
 [Tt]emp
-[Bb]in
-[Oo]bj
 [Ll]ogs
-[Bb]uild
-[Bb]uilds
-generated
-artifacts
 
 ### Temp files
 *.bak
@@ -117,18 +62,19 @@ id_ed25519*
 id_ecdsa*
 *.token
 
-### Installation transfer artefacts (never commit)
-# Source snapshots and host inventory handoffs move through the workstation
-# while operating an installation; they describe a live installation.
-.ai-stand-stage-*
-*.tar.gz
-*handoff*.json
+### Ansible
+.ansible
+*.retry
+/ansible-setup/inventories/*
+!/ansible-setup/inventories/.gitkeep
+!/ansible-setup/inventories/example/
+/ansible-setup/inventories/example/*
+!/ansible-setup/inventories/example/inventory.yaml
 
-### Full path
+### Software cache and logs
 .download
 .logs
-ansible-setup/inventories/*
-!ansible-setup/inventories/.gitkeep
-ai-agents-test/set-api-keys.ps1
-ai-agents-test/.vagrant/
-ai-agents-test/results/*
+
+### Agent benchmark
+/ai-agents-test/set-api-keys.ps1
+/ai-agents-test/results/*
