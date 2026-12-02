@@ -1,0 +1,41 @@
+name: Предложение функции
+description: Предложите улучшение модуля или документации.
+title: "[Feature] "
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Модуль
+      options:
+        - software
+        - ansible-setup
+        - ai-agents-test
+        - Документация и репозиторий
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Задача пользователя
+      description: Какую задачу трудно выполнить сейчас?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Предлагаемое поведение
+      description: Опишите результат, который должен получить пользователь.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Критерии приёмки
+      description: Перечислите наблюдаемые условия, по которым можно проверить результат.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Альтернативы и ссылки
+      description: Если есть, добавьте ограничения, альтернативы и публичные ссылки.

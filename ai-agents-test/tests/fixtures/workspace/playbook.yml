@@ -1,0 +1,6 @@
+---
+- name: Apply the workspace fixture
+  hosts: all
+  gather_facts: false
+  roles:
+    - fixture_accounts

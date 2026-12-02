@@ -1,0 +1,10 @@
+{
+  "name": "ai-agents-test-cli",
+  "private": true,
+  "optionalDependencies": {
+    "@kilocode/cli-linux-arm64": "7.8.40",
+    "@kilocode/cli-linux-x64-baseline": "7.8.40",
+    "@opencode/cli-linux-arm64": "2.4.3",
+    "@opencode/cli-linux-x64-baseline": "2.4.3"
+  }
+}

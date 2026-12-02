@@ -1,5 +1,5 @@
 ---
-
+# Скопируйте пример в локальный inventory. Незаменённые заглушки останавливают запуск.
 all:
   vars:
     accounts_list:
@@ -8,7 +8,6 @@ all:
         gid: 9999
         shell: /bin/bash
         sudo: passwordless
-        password_lock: false
         ssh_authorized_keys:
           - CHANGE_ME
       - name: service
@@ -24,25 +23,15 @@ all:
         sudo: none
         password_lock: true
       - name: user
-        password_plaintext: CHANGE_ME
         uid: 30000
         gid: 30000
         shell: /bin/bash
         sudo: group
-        password_lock: false
         ssh_authorized_keys:
           - CHANGE_ME
+    # Для пароля user добавьте accounts_password_hashes в group_vars/all/vault.yml.
   hosts:
-    test01:
-      target_hostname: CHANGE_ME
+    example:
+      ansible_host: CHANGE_ME
       ansible_user: CHANGE_ME
-      ansible_password: CHANGE_ME
-      ansible_ssh_private_key_file: CHANGE_ME
-    test02:
       target_hostname: CHANGE_ME
-      ansible_user: CHANGE_ME
-      ansible_password: CHANGE_ME
-    test03:
-      target_hostname: CHANGE_ME
-      ansible_user: CHANGE_ME
-      ansible_password: CHANGE_ME

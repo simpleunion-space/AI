@@ -1,0 +1,42 @@
+name: Сообщение об ошибке
+description: Опишите воспроизводимую ошибку.
+title: "[Bug] "
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Модуль
+      options:
+        - software
+        - ansible-setup
+        - ai-agents-test
+        - Документация и репозиторий
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Окружение и версии
+      description: Укажите ОС, версии инструментов и ревизию репозитория.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Шаги воспроизведения
+      description: Укажите минимальную последовательность действий.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Ожидаемый результат
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Фактический результат и логи
+      description: Перед публикацией удалите из логов ключи API, пароли и данные inventory.
+    validations:
+      required: true

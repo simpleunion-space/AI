@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="{{ site.lang }}">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light dark">
+    <title>{{ page.title | escape }} · {{ site.title | escape }}</title>
+    <link rel="stylesheet" href="{{ '/assets/docs.css' | relative_url }}">
+  </head>
+  <body>
+    <a class="skip-link" href="#content">К содержанию</a>
+    <header class="site-header">
+      <div class="site-header-inner">
+        <a class="site-brand" href="{{ '/' | relative_url }}">{{ site.title | escape }}</a>
+        <a href="https://github.com/simpleunion-space/ai">Репозиторий</a>
+      </div>
+    </header>
+    <div class="site-shell">
+      <nav class="docs-nav" aria-label="Документация">
+        <ul>
+          {% for item in site.data.navigation %}
+          <li>
+            <a href="{{ item.url | relative_url }}"{% if item.url == page.url %} aria-current="page"{% endif %}>{{ item.title | escape }}</a>
+          </li>
+          {% endfor %}
+        </ul>
+      </nav>
+      <main class="document" id="content" tabindex="-1">
+        {{ content }}
+      </main>
+    </div>
+  </body>
+</html>

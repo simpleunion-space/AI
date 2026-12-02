@@ -1,0 +1,5 @@
+[
+  {"name":"alternate-service","uid":23001,"gid":23001,"shell":"/bin/bash","sudo":"none"},
+  {"name":"alternate-admin","uid":23002,"gid":23002,"shell":"/bin/bash","sudo":"nopasswd"},
+  {"name":"alternate-operator","uid":23003,"gid":23003,"shell":"/bin/bash","sudo":"password"}
+]

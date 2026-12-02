@@ -1,0 +1,47 @@
+---
+- name: Inspect the SSH configuration directory
+  ansible.builtin.stat:
+    path: "{{ ssh_account_dir }}"
+    follow: false
+  register: ssh_dir
+
+- name: Verify that the account can safely manage its SSH directory
+  ansible.builtin.assert:
+    that: >-
+      not ssh_dir.stat.exists or
+      (ssh_dir.stat.isdir and ssh_dir.stat.uid == ssh_account_uid | int
+       and ssh_dir.stat.mode[-3] in '37' and ssh_dir.stat.mode[-2:] is match('^[0145]{2}$'))
+    fail_msg: "Review the type, ownership and permissions of the .ssh path of {{ ssh_account_name }}."
+
+- name: Verify permissions on the home that contains managed keys
+  when: ssh_dir.stat.exists or ssh_account_keys | length > 0
+  block:
+    - name: Inspect the home directory
+      ansible.builtin.stat:
+        path: "{{ ansible_facts.getent_passwd[ssh_account_name][4] }}"
+        follow: true
+      register: ssh_home
+
+    - name: Require a safe home directory and permission to create missing SSH paths
+      ansible.builtin.assert:
+        that: >-
+          ssh_home.stat.exists and ssh_home.stat.isdir
+          and ssh_home.stat.uid in [0, ssh_account_uid | int]
+          and ssh_home.stat.mode[-2:] is match('^[0145]{2}$')
+          and (ssh_dir.stat.exists or
+               (ssh_home.stat.uid == ssh_account_uid | int and ssh_home.stat.mode[-3] in '37'))
+        fail_msg: "Review the home directory of {{ ssh_account_name }} before configuring SSH."
+
+- name: Inspect the authorized keys file
+  ansible.builtin.stat:
+    path: "{{ ssh_account_file }}"
+    follow: false
+  register: ssh_file
+
+- name: Verify that the account can safely manage its authorized keys
+  ansible.builtin.assert:
+    that: >-
+      not ssh_file.stat.exists or
+      (ssh_file.stat.isreg and ssh_file.stat.uid == ssh_account_uid | int
+       and ssh_file.stat.mode[-3] in '4567' and ssh_file.stat.mode[-2:] is match('^[0145]{2}$'))
+    fail_msg: "Review the type, ownership and permissions of authorized_keys for {{ ssh_account_name }}."

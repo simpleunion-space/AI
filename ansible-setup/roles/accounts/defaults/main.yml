@@ -9,6 +9,9 @@
 #   shell: /bin/bash
 #   sudo: none | group | passwordless
 #   ssh_authorized_keys: []
-#   password_lock: false
-#   password_plaintext: <локальный plaintext-пароль; задаётся только при необходимости>
-accounts_list: []
+#   ssh_revoked_keys: []
+#   password_lock: false  # при отсутствии сохранить состояние существующего пароля
+# Leave accounts_list undefined when only the hostname should be managed.
+accounts_password_hashes: {}
+accounts_legacy_sudo_files: []
+accounts_legacy_sudo_members: []

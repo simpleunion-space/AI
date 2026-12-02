@@ -1,60 +1,53 @@
-[CmdletBinding()]
-param()
+﻿[CmdletBinding()]
+param(
+    [string]$Config,
+    [string]$Task,
+    [string]$Results,
+    [switch]$AllowPartial
+)
 
 $ErrorActionPreference = 'Stop'
-
 $moduleRoot = Split-Path -Parent $PSCommandPath
-Set-Location -LiteralPath $moduleRoot
+$benchmarkExitCode = 1
 
-function Stop-Run([string]$Message) {
-    Write-Error $Message
+if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
+    Write-Error 'Для запуска нужен Node.js 22 или новее.'
+    exit 1
+}
+$benchmarkNodeMajor = & node -p "Number(process.versions.node.split('.')[0])"
+if ($LASTEXITCODE -ne 0 -or [int]$benchmarkNodeMajor -lt 22) {
+    Write-Error 'Для запуска нужен Node.js 22 или новее.'
     exit 1
 }
 
-if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
-    Stop-Run 'Docker CLI не найден. Установите Docker Desktop и повторите запуск.'
-}
-
-& docker info --format '{{.ServerVersion}}' *> $null
-if ($LASTEXITCODE -ne 0) {
-    Stop-Run 'Docker Desktop daemon недоступен. Запустите Docker Desktop и убедитесь, что текущая учётная запись имеет к нему доступ.'
-}
-
-$keyScript = Join-Path $moduleRoot 'set-api-keys.ps1'
-if (Test-Path -LiteralPath $keyScript) {
-    . $keyScript
-} else {
-    Write-Warning 'Локальный set-api-keys.ps1 не найден. Runner создаст диагностический preflight-отчёт с отсутствующими переменными.'
-}
-
-$configPath = Join-Path $moduleRoot 'benchmark.json'
+$originalBenchmarkEnvironment = [Environment]::GetEnvironmentVariables('Process')
+$benchmarkArguments = @()
+if ($Config) { $benchmarkArguments += @('--config', $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Config)) }
+if ($Task) { $benchmarkArguments += @('--task', $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Task)) }
+if ($Results) { $benchmarkArguments += @('--results', $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Results)) }
+if ($AllowPartial) { $benchmarkArguments += '--allow-partial' }
+Push-Location
 try {
-    $config = Get-Content -Raw -LiteralPath $configPath | ConvertFrom-Json
-} catch {
-    Stop-Run "Не удалось прочитать benchmark.json: $($_.Exception.Message)"
-}
-
-$environmentNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
-foreach ($provider in $config.providers) {
-    if (-not $provider.enabled) { continue }
-    if ($provider.api_key_env) { [void]$environmentNames.Add([string]$provider.api_key_env) }
-    if ($provider.base_url_env) { [void]$environmentNames.Add([string]$provider.base_url_env) }
-}
-
-$runArguments = [System.Collections.Generic.List[string]]::new()
-foreach ($name in $environmentNames) {
-    if (-not (Test-Path -LiteralPath "Env:$name")) {
-        Set-Item -LiteralPath "Env:$name" -Value ''
+    $benchmarkKeyScript = Join-Path $moduleRoot 'set-api-keys.ps1'
+    if (Test-Path -LiteralPath $benchmarkKeyScript -PathType Leaf) {
+        . $benchmarkKeyScript
     }
-    [void]$runArguments.Add('--env')
-    [void]$runArguments.Add($name)
+    & node (Join-Path $moduleRoot 'scripts/run-benchmark.mjs') @benchmarkArguments
+    if ($LASTEXITCODE -eq 0) { $benchmarkExitCode = 0 }
+} catch {
+    Write-Warning 'Не удалось запустить бенчмарк. Проверьте Node.js и локальный файл настроек.'
+} finally {
+    $currentBenchmarkEnvironment = [Environment]::GetEnvironmentVariables('Process')
+    foreach ($benchmarkName in $currentBenchmarkEnvironment.Keys) {
+        if (-not $originalBenchmarkEnvironment.Contains($benchmarkName)) {
+            Remove-Item -LiteralPath ("Env:" + $benchmarkName)
+        }
+    }
+    foreach ($benchmarkName in $originalBenchmarkEnvironment.Keys) {
+        if ($currentBenchmarkEnvironment[$benchmarkName] -cne $originalBenchmarkEnvironment[$benchmarkName]) {
+            [Environment]::SetEnvironmentVariable($benchmarkName, $originalBenchmarkEnvironment[$benchmarkName], 'Process')
+        }
+    }
+    Pop-Location
 }
-
-$resultsRoot = Join-Path $moduleRoot 'results'
-New-Item -ItemType Directory -Force -Path $resultsRoot | Out-Null
-
-& docker compose -f (Join-Path $moduleRoot 'compose.yaml') build --pull --no-cache benchmark
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-& docker compose -f (Join-Path $moduleRoot 'compose.yaml') run --rm @runArguments benchmark
-exit $LASTEXITCODE
+exit $benchmarkExitCode

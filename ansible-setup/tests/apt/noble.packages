@@ -1,0 +1,9 @@
+acl=2.3.2-1build1.1
+ca-certificates=20261130ubuntu0.24.04.1
+dbus=1.14.10-4ubuntu4.1
+libcrypt1=1:4.4.36-4build1
+openssh-server=1:9.6p1-3ubuntu13.20
+python3=3.12.3-0ubuntu2.1
+python3-venv=3.12.3-0ubuntu2.1
+sudo=1.9.15p5-3ubuntu5.24.04.4
+systemd=255.4-1ubuntu8.19

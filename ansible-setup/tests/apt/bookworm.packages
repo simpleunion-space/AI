@@ -1,0 +1,9 @@
+acl=2.3.1-3
+ca-certificates=20250419~deb12u2
+dbus=1.14.10-1~deb12u1
+libcrypt1=1:4.4.33-2
+openssh-server=1:9.2p1-2+deb12u10
+python3=3.11.2-1+b1
+python3-venv=3.11.2-1+b1
+sudo=1.9.13p3-1+deb12u4
+systemd=252.39-1~deb12u2

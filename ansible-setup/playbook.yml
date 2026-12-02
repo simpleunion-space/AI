@@ -1,6 +1,106 @@
 ---
 - hosts: all
   become: true
-  roles:
-    - system
-    - accounts
+  gather_facts: false
+  any_errors_fatal: true
+  strategy: linear
+  pre_tasks:
+    - name: Validate inventory on the controller
+      ansible.builtin.set_fact:
+        account_policy: >-
+          {{ accounts_list | default([]) | validate_account_policy(
+            accounts_list is defined,
+            accounts_password_hashes | default({}),
+            accounts_legacy_sudo_files | default([]),
+            accounts_legacy_sudo_members | default([]),
+            target_hostname | default(''),
+            {'ansible_host': ansible_host | default(''),
+             'ansible_user': ansible_user | default(''),
+             'ansible_password': ansible_password | default(''),
+             'ansible_ssh_private_key_file': ansible_ssh_private_key_file | default(''),
+             'ansible_become_password': ansible_become_password | default('')}
+          ) }}
+      no_log: true
+
+    - name: Stop before connecting when inventory is invalid
+      ansible.builtin.assert:
+        that: not account_policy.error
+        fail_msg: "{{ account_policy.error }}"
+
+    - name: Gather host platform facts
+      ansible.builtin.setup:
+        gather_subset:
+          - "!all"
+          - min
+      when: account_policy.manage_accounts or account_policy.hostname | length > 0
+
+    - name: Check target distribution
+      ansible.builtin.assert:
+        that: >-
+          (ansible_facts.distribution == 'Debian' and ansible_facts.distribution_major_version == '12')
+          or (ansible_facts.distribution == 'Ubuntu' and ansible_facts.distribution_version is match('^24[.]04(?:[.]|$)'))
+        fail_msg: ansible-setup supports Debian 12 and Ubuntu 24.04 targets.
+      when: account_policy.manage_accounts or account_policy.hostname | length > 0
+
+    - name: Verify that provisioning has root privileges
+      ansible.builtin.command:
+        argv: [/usr/bin/id, -u]
+      register: accounts_effective_uid
+      check_mode: false
+      changed_when: false
+      failed_when: accounts_effective_uid.rc != 0 or accounts_effective_uid.stdout != '0'
+      when: account_policy.manage_accounts or account_policy.hostname | length > 0
+
+    - name: Identify the connection account before checking access transitions
+      ansible.builtin.command:
+        argv: [/usr/bin/id, -un]
+      become: false
+      vars:
+        ansible_become: false
+      check_mode: false
+      changed_when: false
+      register: accounts_bootstrap_user
+      when: (account_policy.manage_accounts or account_policy.hostname | length > 0) and not ansible_become | bool
+
+    - name: Require access to the connection account for preliminary checks
+      ansible.builtin.assert:
+        that: accounts_bootstrap_user.stdout is defined
+        fail_msg: Allow preliminary tasks to run without become. Use the normal Ansible become setting instead of an extra-variable override.
+      when: account_policy.manage_accounts or account_policy.hostname | length > 0
+
+  tasks:
+    - name: Check and apply the provisioning plan
+      block:
+        - name: Acquire the host provisioning lock
+          ansible_setup_lock:
+            state: acquire
+          register: accounts_provisioning_lock
+          when: account_policy.manage_accounts or account_policy.hostname | length > 0
+
+        - name: Check host account prerequisites before provisioning
+          ansible.builtin.include_role:
+            name: accounts
+            tasks_from: preflight
+          when: account_policy.manage_accounts
+
+        - name: Check hostname prerequisites before provisioning
+          ansible.builtin.include_role:
+            name: system
+            tasks_from: preflight
+          when: account_policy.hostname | length > 0
+
+        - name: Apply hostname
+          ansible.builtin.include_role:
+            name: system
+
+        - name: Apply accounts
+          ansible.builtin.include_role:
+            name: accounts
+          when: account_policy.manage_accounts
+
+      always:
+        - name: Release this run's host provisioning lock
+          ansible_setup_lock:
+            state: release
+            token: "{{ accounts_provisioning_lock.token }}"
+          when: accounts_provisioning_lock.token is defined

@@ -1,0 +1,242 @@
+---
+- name: Read local user and group entries
+  ansible.builtin.getent:
+    database: "{{ item }}"
+    service: files
+    split: ":"
+  loop: [passwd, group]
+  register: accounts_local_entries
+  no_log: true
+
+- name: Read current user and group entries from NSS
+  ansible.builtin.getent:
+    database: "{{ item }}"
+    split: ":"
+  loop: [passwd, group]
+  no_log: true
+
+- name: Read the protected account ownership record
+  ansible_setup_state:
+    path: "{{ accounts_state_file }}"
+  register: accounts_state
+
+- name: Load existing account ownership
+  ansible.builtin.set_fact:
+    accounts_previous: "{{ accounts_state.ownership }}"
+
+- name: Check identity conflicts and determine retired key blocks
+  ansible.builtin.set_fact:
+    accounts_plan: >-
+      {{ account_policy | plan_accounts(
+          ansible_facts.getent_passwd, ansible_facts.getent_group, accounts_previous,
+          accounts_local_entries.results[0].ansible_facts.getent_passwd,
+          accounts_local_entries.results[1].ansible_facts.getent_group) }}
+
+- name: Stop before changes on an identity conflict
+  ansible.builtin.assert:
+    that: not accounts_plan.error
+    fail_msg: "{{ accounts_plan.error }}"
+
+- name: Verify that named and numeric identity lookups agree with the local database
+  ansible_setup_nss:
+    accounts: "{{ account_policy.accounts | map(attribute='name') | zip(account_policy.accounts | map(attribute='uid'), account_policy.accounts | map(attribute='gid')) | list }}"
+    previous_users: "{{ (accounts_previous.ssh_accounts.keys() | list) + account_policy.legacy_members + account_policy.legacy_files }}"
+    legacy_sudo: "{{ account_policy.legacy_members | length > 0 }}"
+
+- name: Verify SSH prerequisites for declared users before other changes
+  ansible.builtin.include_tasks: ssh_preflight.yml
+  vars:
+    ssh_account_name: "{{ item.name }}"
+    ssh_account_keys: "{{ item.ssh_keys }}"
+  loop: "{{ account_policy.accounts }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when: >-
+    item.name in ansible_facts.getent_passwd
+    and (item.ssh_keys | length > 0 or item.revoked | length > 0 or item.name in accounts_previous.ssh_accounts)
+
+- name: Verify SSH prerequisites for previously managed users
+  ansible.builtin.include_tasks: ssh_preflight.yml
+  vars:
+    ssh_account_name: "{{ item }}"
+    ssh_account_keys: []
+  loop: "{{ accounts_plan.retired }}"
+  when: item not in (account_policy.accounts | map(attribute='name') | list)
+
+- name: Resolve homes before creating accounts with managed keys
+  when: accounts_new_ssh | length > 0
+  vars:
+    accounts_new_ssh: >-
+      {{ account_policy.accounts | rejectattr('name', 'in', ansible_facts.getent_passwd)
+         | selectattr('ssh_keys') | list }}
+  block:
+    - name: Read useradd defaults
+      ansible.builtin.command:
+        argv: [/usr/sbin/useradd, -D]
+      register: accounts_useradd_defaults
+      check_mode: false
+      changed_when: false
+
+    - name: Read the default home directory prefix
+      ansible.builtin.set_fact:
+        accounts_home_prefix: "{{ accounts_useradd_defaults.stdout | regex_findall('(?m)^HOME=(/[^\r\n]+)$') | first | default('') }}"
+        accounts_home_skeleton: "{{ accounts_useradd_defaults.stdout | regex_findall('(?m)^SKEL=(/[^\r\n]+)$') | first | default('') }}"
+
+    - name: Require a known home directory prefix
+      ansible.builtin.assert:
+        that: accounts_home_prefix | length > 0 and accounts_home_skeleton | length > 0
+        fail_msg: Cannot determine the default home directory and skeleton for new users.
+
+    - name: Check that the planned home and skeleton preserve managed SSH access
+      ansible_setup_ssh_check:
+        name: "{{ item.name }}"
+        keys: "{{ item.ssh_keys }}"
+        skeleton: "{{ accounts_home_skeleton }}"
+        home: "{{ accounts_home_prefix }}/{{ item.name }}"
+        expected_uid: "{{ item.uid }}"
+        planned_gid: "{{ item.gid }}"
+        daemon: true
+      loop: "{{ accounts_new_ssh }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Inspect planned home directories
+      ansible.builtin.stat:
+        path: "{{ accounts_home_prefix }}/{{ item.name }}"
+        follow: false
+      loop: "{{ accounts_new_ssh }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: accounts_planned_homes
+
+    - name: Reject pre-existing homes of new users with managed keys
+      ansible.builtin.assert:
+        that: not item.stat.exists
+        fail_msg: "Review the pre-existing home of {{ item.item.name }} before creating the account."
+      loop: "{{ accounts_planned_homes.results }}"
+      loop_control:
+        label: "{{ item.item.name }}"
+
+- name: Inspect declared account shells
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    follow: true
+  loop: "{{ account_policy.accounts | map(attribute='shell') | unique | list }}"
+  register: accounts_shells
+
+- name: Require executable shells before provisioning
+  ansible.builtin.assert:
+    that: item.stat.exists and item.stat.isreg and item.stat.executable
+    fail_msg: "Shell {{ item.item }} must be an executable file."
+  loop: "{{ accounts_shells.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: Verify that a changed bootstrap shell preserves command execution
+  ansible_setup_system_check:
+    bootstrap_user: "{{ accounts_bootstrap_user.stdout }}"
+    shell: "{{ item.shell }}"
+  loop: "{{ account_policy.accounts | selectattr('name', 'equalto', accounts_bootstrap_user.stdout) | list }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when: accounts_bootstrap_user.stdout != 'root'
+
+- name: Inspect existing managed sudoers file
+  ansible.builtin.stat:
+    path: "{{ accounts_sudo_file }}"
+    follow: false
+  register: accounts_sudo_state
+
+- name: Determine whether to reconcile managed sudo access
+  ansible.builtin.set_fact:
+    accounts_sudo_grants: "{{ account_policy.accounts | rejectattr('sudo', 'equalto', 'none') | list }}"
+    accounts_manage_sudo: >-
+      {{ (account_policy.accounts | rejectattr('sudo', 'equalto', 'none') | list | length > 0)
+         or accounts_sudo_state.stat.exists or account_policy.legacy_files | length > 0
+         or account_policy.legacy_members | length > 0 }}
+
+- name: Check sudo prerequisites
+  when: accounts_manage_sudo
+  block:
+    - name: Verify current sudoers configuration
+      ansible.builtin.command:
+        argv: [/usr/sbin/visudo, -c]
+      check_mode: false
+      changed_when: false
+
+    - name: Require a safe managed sudoers file
+      ansible.builtin.assert:
+        that: not accounts_sudo_state.stat.exists or (accounts_sudo_state.stat.isreg and accounts_sudo_state.stat.uid == 0)
+        fail_msg: Managed sudo rules must be regular root-owned files.
+
+    - name: Read existing managed sudoers content
+      ansible.builtin.slurp:
+        src: "{{ accounts_sudo_file }}"
+      register: accounts_sudo_content
+      when: accounts_sudo_state.stat.exists
+
+    - name: Protect manual sudoers files
+      ansible.builtin.assert:
+        that: (accounts_sudo_content.content | b64decode).startswith('# Managed by ansible-setup')
+        fail_msg: The managed sudoers path contains a file without the ansible-setup marker.
+      when: accounts_sudo_state.stat.exists
+
+- name: Check explicitly selected legacy sudoers files
+  ansible.builtin.include_tasks: legacy_sudo_check.yml
+  loop: "{{ account_policy.legacy_files }}"
+  loop_control:
+    loop_var: legacy_account
+
+- name: Record current legacy sudo members
+  ansible.builtin.set_fact:
+    accounts_legacy_members_present: >-
+      {{ account_policy.legacy_members
+         | intersect((ansible_facts.getent_group.sudo | default(['x', '0', '']))[2].split(','))
+         | sort }}
+
+- name: Reject conflicting manual sudo permissions before changes
+  ansible_setup_sudo_check:
+    grants: "{{ accounts_sudo_grants }}"
+    managed_file: "{{ accounts_sudo_file }}"
+    legacy_files: "{{ account_policy.legacy_files }}"
+    legacy_files_present: "{{ accounts_legacy_files_present | default([]) }}"
+    legacy_members: "{{ accounts_legacy_members_present }}"
+    bootstrap_user: "{{ accounts_bootstrap_user.stdout }}"
+    manage_sudo: "{{ accounts_manage_sudo }}"
+    target_hostname: "{{ account_policy.hostname }}"
+
+- name: Verify password and lock requests before changes
+  ansible.builtin.include_tasks: passwords.yml
+  vars:
+    accounts_credentials_preflight: true
+
+- name: Determine whether the bootstrap password state would change
+  ansible.builtin.set_fact:
+    accounts_bootstrap_shadow_change: >-
+      {{ accounts_credentials_result.results | default([])
+         | selectattr('item.name', 'equalto', accounts_bootstrap_user.stdout)
+         | selectattr('would_change', 'defined') | selectattr('would_change') | list | length > 0 }}
+  no_log: true
+  when: accounts_bootstrap_user.stdout != 'root'
+
+- name: Protect bootstrap authentication during account setup
+  when: accounts_bootstrap_shadow_change | default(false)
+  block:
+    - name: Test a fresh root sudo invocation as the connection user
+      ansible.builtin.command:
+        argv: [/usr/bin/sudo, -n, -k, -u, root, --, /bin/sh, -c, 'exec /usr/bin/id -u']
+      become: false
+      vars:
+        ansible_become: false
+      check_mode: false
+      changed_when: false
+      failed_when: false
+      no_log: true
+      register: accounts_bootstrap_sudo
+
+    - name: Reject changes to a password required for bootstrap sudo
+      ansible.builtin.assert:
+        that:
+          - accounts_bootstrap_sudo.rc == 0
+          - accounts_bootstrap_sudo.stdout == '0'
+        fail_msg: This run would change the password state required for bootstrap sudo. Rerun as root or a separate administrator.

@@ -1,0 +1,108 @@
+name: Проверки проекта
+
+"on":
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  software:
+    if: github.server_url == 'https://github.com'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+      - name: Установщик и каталог в Windows PowerShell
+        if: matrix.shell == 'powershell'
+        shell: powershell
+        run: ./software/tests/run.ps1
+      - name: HTTPS в Windows PowerShell
+        if: matrix.shell == 'powershell'
+        shell: powershell
+        run: ./software/tests/run-https.ps1
+      - name: Установщик и каталог в PowerShell 7
+        if: matrix.shell == 'pwsh'
+        shell: pwsh
+        run: ./software/tests/run.ps1
+      - name: HTTPS в PowerShell 7
+        if: matrix.shell == 'pwsh'
+        shell: pwsh
+        run: ./software/tests/run-https.ps1
+
+  ansible:
+    if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Проверки одноразовых Linux-целей
+        run: bash ansible-setup/tests/run.sh
+
+  benchmark:
+    if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+      - name: Проверки Node.js
+        run: node --test ai-agents-test/tests/*.test.mjs
+      - name: Прогон с тестовым контейнером и провайдером
+        shell: pwsh
+        run: ./ai-agents-test/tests/offline-smoke.ps1
+      - name: Сборка образа с закреплёнными CLI без кэша
+        run: docker compose -f ai-agents-test/compose.yaml build --no-cache benchmark
+      - name: Прогон CLI с тестовыми API
+        shell: pwsh
+        run: ./ai-agents-test/tests/offline-smoke.ps1 -RealCli
+      - name: Функциональная приёмка артефактов задания
+        shell: pwsh
+        run: ./ai-agents-test/tests/workspace-acceptance.ps1
+
+  workflows:
+    if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Синтаксис GitHub Actions
+        uses: docker://rhysd/actionlint:1.7.12
+      - name: Проверка локального Docker для предпросмотра Pages
+        shell: pwsh
+        run: ./tools/pages/test-preview.ps1
+
+  pages:
+    if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    container: ruby:3.3-bookworm
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Проверка версий внешних зависимостей
+        run: ruby tools/check-dependency-versions.rb
+      - name: Сборка сайта, ссылки и шаблоны
+        run: bash tools/pages/check.sh
+      - name: Сборка сайта с движком GitHub Pages
+        run: bash tools/pages/check.sh --github-pages

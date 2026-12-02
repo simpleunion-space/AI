@@ -1,0 +1,13 @@
+title: AI automation workspace
+description: Инструкции по модулям автоматизации SimpleUnion
+lang: ru
+markdown: kramdown
+permalink: pretty
+exclude:
+  - issue-templates
+defaults:
+  - scope:
+      path: ""
+      type: pages
+    values:
+      layout: default

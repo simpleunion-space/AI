@@ -4,73 +4,118 @@
     name: "{{ item.name }}"
     gid: "{{ item.gid }}"
     state: present
-  loop: "{{ accounts_list }}"
+  loop: "{{ account_policy.accounts }}"
   loop_control:
     label: "{{ item.name }}"
 
-- name: Ensure user accounts exist
+- name: Plan users whose primary groups would first be created
+  ansible.builtin.debug:
+    msg: "Would create user {{ item.name }} after its primary group."
+  changed_when: true
+  loop: "{{ account_policy.accounts }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when: ansible_check_mode and item.name not in ansible_facts.getent_group
+
+- name: Apply user attributes
   ansible.builtin.user:
     name: "{{ item.name }}"
     uid: "{{ item.uid }}"
     group: "{{ item.name }}"
     shell: "{{ item.shell }}"
-    password_lock: "{{ item.password_lock | default(false) }}"
     create_home: true
     state: present
-  loop: "{{ accounts_list }}"
+  loop: "{{ account_policy.accounts }}"
   loop_control:
     label: "{{ item.name }}"
+  when: not ansible_check_mode or item.name in ansible_facts.getent_group
+- name: Reconcile password and lock state
+  ansible.builtin.include_tasks: passwords.yml
+  vars:
+    accounts_credentials_preflight: false
 
-- name: Set passwords for configured accounts
-  ansible.builtin.user:
-    name: "{{ item.name }}"
-    password: >-
-      {{ item.password_plaintext | password_hash(
-        'sha512',
-        ((inventory_hostname ~ ':' ~ item.name) | hash('sha256')) | truncate(16, true, '')
-      ) }}
-    password_lock: false
-    update_password: always
-  loop: "{{ accounts_list }}"
-  loop_control:
-    label: "{{ item.name }}"
-  when: item.password_plaintext is defined
+- name: Refresh account paths after provisioning
+  ansible.builtin.getent:
+    database: passwd
+    split: ":"
+  when: not ansible_check_mode
   no_log: true
 
-# Plain sudo-group membership - relies on the distro's own /etc/sudoers
-# "%sudo ALL=(ALL:ALL) ALL" line, so the account's own login password is
-# what sudo prompts for. No dedicated sudoers.d file for this case.
-- name: Add sudo-group accounts to the sudo group
-  ansible.builtin.user:
-    name: "{{ item.name }}"
-    groups: sudo
-    append: true
-  loop: "{{ accounts_list }}"
+- name: Plan key changes for users that would be created
+  ansible.builtin.debug:
+    msg: "Would configure SSH keys after creating user {{ item.name }}."
+  changed_when: true
+  loop: "{{ account_policy.accounts }}"
   loop_control:
     label: "{{ item.name }}"
-  when: item.sudo | default('none') == 'group'
+  when: ansible_check_mode and item.name not in ansible_facts.getent_passwd and item.ssh_keys | length > 0
 
-- name: Grant passwordless sudo to designated accounts
+- name: Record identities of accounts with managed keys
+  ansible.builtin.set_fact:
+    accounts_desired_ssh: >-
+      {{ (accounts_desired_ssh | default({})) |
+         combine({item.name: {'uid': item.uid, 'home': ansible_facts.getent_passwd[item.name][4]}}) }}
+  loop: "{{ account_policy.accounts }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when: not ansible_check_mode and item.ssh_keys | length > 0
+
+- name: Store SSH ownership before changing keys
+  when: not ansible_check_mode and (accounts_state.exists or accounts_desired_ssh | default({}) | length > 0)
+  block:
+    - name: Ensure owned SSH registry directory
+      ansible.builtin.file:
+        path: "{{ accounts_state_file | dirname }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Retain current and previous ownership until key changes complete
+      ansible.builtin.copy:
+        dest: "{{ accounts_state_file }}"
+        content: "{{ {'version': 1, 'ssh_accounts': accounts_previous.ssh_accounts | combine(accounts_desired_ssh | default({}))} | to_nice_json }}"
+        owner: root
+        group: root
+        mode: "0600"
+
+- name: Reconcile SSH keys of declared users
+  ansible.builtin.include_tasks: ssh_keys.yml
+  vars:
+    ssh_account_name: "{{ ssh_account.name }}"
+    ssh_account_keys: "{{ ssh_account.ssh_keys }}"
+    ssh_revoked_keys: "{{ ssh_account.revoked }}"
+  loop: "{{ account_policy.accounts }}"
+  loop_control:
+    loop_var: ssh_account
+    label: "{{ ssh_account.name }}"
+  when: >-
+    ssh_account.name in ansible_facts.getent_passwd
+    and (ssh_account.ssh_keys | length > 0 or ssh_account.revoked | length > 0
+         or ssh_account.name in accounts_previous.ssh_accounts)
+
+- name: Revoke owned SSH keys of users removed from the inventory
+  ansible.builtin.include_tasks: ssh_keys.yml
+  vars:
+    ssh_account_name: "{{ retired_account }}"
+    ssh_account_keys: []
+    ssh_revoked_keys: []
+  loop: "{{ accounts_plan.retired }}"
+  loop_control:
+    loop_var: retired_account
+  when: retired_account not in (account_policy.accounts | map(attribute='name') | list)
+
+- name: Record remaining SSH ownership
   ansible.builtin.copy:
-    dest: "/etc/sudoers.d/{{ item.name }}"
-    content: "{{ item.name }} ALL=(ALL) NOPASSWD:ALL\n"
+    dest: "{{ accounts_state_file }}"
+    content: >-
+      {{ {'version': 1, 'ssh_accounts':
+          (accounts_previous.ssh_accounts | dict2items | rejectattr('key', 'in', ansible_facts.getent_passwd) |
+           items2dict) | combine(accounts_desired_ssh | default({}))} | to_nice_json }}
     owner: root
     group: root
-    mode: "0440"
-    validate: "visudo -cf %s"
-  loop: "{{ accounts_list }}"
-  loop_control:
-    label: "{{ item.name }}"
-  when: item.sudo | default('none') == 'passwordless'
+    mode: "0600"
+  when: not ansible_check_mode and (accounts_state.exists or accounts_desired_ssh | default({}) | length > 0)
 
-# exclusive: false - only ever adds the listed keys, never removes a key
-# that was added to the account outside this playbook.
-- name: Deploy authorized SSH keys
-  ansible.posix.authorized_key:
-    user: "{{ item.0.name }}"
-    key: "{{ item.1 }}"
-    exclusive: false
-    state: present
-  loop: "{{ accounts_list | subelements('ssh_authorized_keys', skip_missing=True) }}"
-  loop_control:
-    label: "{{ item.0.name }}"
+- name: Apply sudo policy after reconciling account access
+  ansible.builtin.import_tasks: sudo.yml

@@ -1,0 +1,11 @@
+---
+all:
+  hosts:
+    localhost:
+      ansible_connection: local
+      ansible_python_interpreter: /usr/bin/python3
+  vars:
+    fixture_accounts:
+      - {name: alternate-service, id: 23001, shell: /bin/bash, sudo_access: none}
+      - {name: alternate-admin, id: 23002, shell: /bin/bash, sudo_access: nopasswd, ssh_key: "ssh-ed25519 AAAAfixture-alternate-admin"}
+      - {name: alternate-operator, id: 23003, shell: /bin/bash, sudo_access: password, ssh_key: "ssh-ed25519 AAAAfixture-alternate-operator"}

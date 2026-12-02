@@ -1,4 +1,10 @@
 *
 !Dockerfile
+!package.json
+!package-lock.json
+!debian.sources
 !scripts/
 !scripts/**
+!tests/
+!tests/mock-cli.mjs
+!tests/mock-server.mjs

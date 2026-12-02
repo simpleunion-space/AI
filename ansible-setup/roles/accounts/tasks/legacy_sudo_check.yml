@@ -1,0 +1,28 @@
+---
+- name: Inspect legacy sudoers file
+  ansible.builtin.stat:
+    path: "/etc/sudoers.d/{{ legacy_account }}"
+    follow: false
+  register: legacy_sudo
+
+- name: Verify legacy sudoers ownership before removing it
+  when: legacy_sudo.stat.exists
+  block:
+    - name: Require a regular root-owned legacy file
+      ansible.builtin.assert:
+        that: legacy_sudo.stat.isreg and legacy_sudo.stat.uid == 0
+        fail_msg: "Review /etc/sudoers.d/{{ legacy_account }} manually."
+
+    - name: Read old sudoers rule
+      ansible.builtin.slurp:
+        src: "/etc/sudoers.d/{{ legacy_account }}"
+      register: legacy_sudo_text
+
+    - name: Check the exact old role rule
+      ansible.builtin.assert:
+        that: (legacy_sudo_text.content | b64decode).splitlines() == [legacy_account ~ ' ALL=(ALL) NOPASSWD:ALL']
+        fail_msg: "Review /etc/sudoers.d/{{ legacy_account }} manually."
+
+    - name: Record the verified legacy grant
+      ansible.builtin.set_fact:
+        accounts_legacy_files_present: "{{ accounts_legacy_files_present | default([]) + [legacy_account] }}"

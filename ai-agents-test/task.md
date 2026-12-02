@@ -29,3 +29,8 @@ Deliverable: an Ansible role (plus whatever minimal playbook, inventory example
 and README are needed to actually run it with `ansible-playbook`) that achieves
 this end state. Keep account-specific data (UID/GID/shell/sudo mode/SSH keys) as
 inventory/variable data rather than literals inside the role's tasks.
+
+Put `playbook.yml`, `inventory.yml`, `README.md`, and the `roles/` directory in
+the current workspace. Use inventory that can run against the local Debian
+target without network access. The container restricts privilege escalation.
+As root, use `visudo -c` and `sudo -l -U ACCOUNT` to validate the sudo policy.

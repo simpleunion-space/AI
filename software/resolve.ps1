@@ -1,186 +1,178 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-Resolves current installer URLs and writes software.yaml.
-
-.DESCRIPTION
-This script does not install software. It queries official vendor URLs/APIs,
-applies the architecture policy, and writes a generated YAML manifest that
-install.ps1 can consume without external PowerShell modules. When a vendor does
-not publish a usable SHA-256, the installer downloaded to calculate it is kept
-in the same cache layout used by install.ps1.
+Resolves and validates a Windows installer catalog, then publishes it atomically.
 #>
 
 [CmdletBinding()]
 param(
-    [string]$OutputPath = '',
-
-    [string]$DownloadRoot = '',
-
+    [string]$OutputPath,
+    [string]$DownloadRoot,
     [switch]$IncludeBothAppArchitectures,
-
-    [string]$LogPath = ''
+    [switch]$IncludeLegacy,
+    [switch]$AllowPartial,
+    [string[]]$AcceptReleaseReissue,
+    [string]$LogPath
 )
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'common.ps1')
+$script:RetiredDotNetChannels = @()
+$script:UnsupportedDotNetPackages = @{}
+$script:RetiredPowerShellChannels = @()
+$script:StockSoftwareManifest = Join-Path $PSScriptRoot 'software.yaml'
+$script:SoftwareApplications = @('7-Zip', 'PDF24 Creator', 'PowerShell', 'Adobe Acrobat Reader', 'OpenVPN Connect', 'OpenConnect GUI', 'WireGuard')
+$script:RequiredDotNetChannels = @('10.0', '11.0')
+$script:TemurinMajors = @(8, 11, 17, 21, 25)
 
-$script:ScriptRoot = if ([string]::IsNullOrWhiteSpace($PSScriptRoot)) { Split-Path -Parent $MyInvocation.MyCommand.Path } else { $PSScriptRoot }
-if ([string]::IsNullOrWhiteSpace($script:ScriptRoot)) {
-    $script:ScriptRoot = Get-Location
-}
-if ([string]::IsNullOrWhiteSpace($OutputPath)) {
-    $OutputPath = Join-Path $script:ScriptRoot 'software.yaml'
-}
-if ([string]::IsNullOrWhiteSpace($DownloadRoot)) {
-    $DownloadRoot = Join-Path $script:ScriptRoot '.download'
-}
-if ([string]::IsNullOrWhiteSpace($LogPath)) {
-    $LogPath = Join-Path (Join-Path $script:ScriptRoot '.logs') ("resolve-{0:yyyyMMdd-HHmmss}.log" -f (Get-Date))
-}
-
-$script:Is64BitOS = [Environment]::Is64BitOperatingSystem
-$script:NativeArch = if ($script:Is64BitOS) { 'x64' } else { 'x86' }
-$script:UserAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) PowerShell software resolve'
-$script:Results = New-Object System.Collections.Generic.List[object]
-
-function Set-TlsDefaults {
-    try {
-        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    }
-    catch {
-        Write-Warning "Could not set TLS defaults: $($_.Exception.Message)"
-    }
-}
-
-function Test-IsWindows {
-    return [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
-}
-
-function Write-Log {
-    param(
-        [ValidateSet('INFO', 'WARN', 'ERROR', 'OK')]
-        [string]$Level,
-
-        [string]$Message
-    )
+function Write-ResolveLog {
+    param([string]$Level, [string]$Message)
 
     $line = '{0:yyyy-MM-dd HH:mm:ss} [{1}] {2}' -f (Get-Date), $Level, $Message
-    $color = switch ($Level) {
-        'WARN' { 'Yellow' }
-        'ERROR' { 'Red' }
-        'OK' { 'Green' }
-        default { 'Gray' }
+    Write-Host $line
+    if ($script:ResolveLogReady) {
+        try {
+            Add-Content -LiteralPath $LogPath -Value $line -Encoding UTF8
+        } catch { Write-Warning "Could not write log: $($_.Exception.Message)" }
     }
-
-    Write-Host $line -ForegroundColor $color
-    Add-Content -LiteralPath $LogPath -Value $line
-}
-
-function Add-Result {
-    param(
-        [string]$Name,
-        [string]$Arch,
-        [string]$Version,
-        [ValidateSet('Resolved', 'Warning', 'Failed')]
-        [string]$Status,
-        [string]$Message,
-        [string]$Url = ''
-    )
-
-    $script:Results.Add([pscustomobject]@{
-        Name    = $Name
-        Arch    = $Arch
-        Version = $Version
-        Status  = $Status
-        Message = $Message
-        Url     = $Url
-    }) | Out-Null
-}
-
-function Get-WebRequestCommonParams {
-    param([string]$Uri)
-
-    $params = @{
-        Uri         = $Uri
-        Headers     = @{ 'User-Agent' = $script:UserAgent }
-        ErrorAction = 'Stop'
-        TimeoutSec  = 60
-    }
-
-    if ($PSVersionTable.PSVersion.Major -lt 6) {
-        $params['UseBasicParsing'] = $true
-    }
-
-    return $params
-}
-
-function Invoke-WebText {
-    param(
-        [string]$Uri,
-        [int]$TimeoutSec = 60
-    )
-
-    Write-Log -Level INFO -Message "Fetching $Uri"
-    $params = Get-WebRequestCommonParams -Uri $Uri
-    $params['TimeoutSec'] = $TimeoutSec
-    $response = Invoke-WebRequest @params
-    return [string]$response.Content
 }
 
 function Invoke-Json {
-    param([string]$Uri)
+    param([string]$Uri, [string[]]$AllowedHosts = @(), [switch]$ExpectArray, [switch]$IncludeHeaders, [long]$MaxBytes = 0)
 
-    Write-Log -Level INFO -Message "Fetching JSON $Uri"
-    $params = @{
-        Uri         = $Uri
-        Headers     = @{ 'User-Agent' = $script:UserAgent }
-        ErrorAction = 'Stop'
-        TimeoutSec  = 90
+    if ($IncludeHeaders) {
+        $response = Invoke-SoftwareRequest -Uri $Uri -AllowedHosts $AllowedHosts -IncludeHeaders -MaxBytes $MaxBytes
+        $body = $response.Body
+    } else {
+        $body = Invoke-SoftwareRequest -Uri $Uri -AllowedHosts $AllowedHosts
     }
-    return Invoke-RestMethod @params
-}
-
-function Test-Url {
-    param([string]$Url)
-
-    try {
-        $params = Get-WebRequestCommonParams -Uri $Url
-        $params['Method'] = 'Head'
-        $params['MaximumRedirection'] = 10
-        $params['TimeoutSec'] = 15
-        [void](Invoke-WebRequest @params)
-        return $true
+    if ($ExpectArray -and $body -notmatch '^\s*\[') { throw 'Expected an array in the release metadata response.' }
+    $decoded = ConvertFrom-Json -InputObject $body
+    if ($IncludeHeaders) {
+        $items = @($decoded)
+        if ($body -match '^\s*\[\s*\]\s*\z') { $items = @() }
+        return [pscustomobject]@{ Items = $items; Link = $response.Link; ByteCount = $response.ByteCount }
     }
-    catch {
-        Write-Log -Level WARN -Message "URL check failed: $Url ($($_.Exception.Message))"
-        return $false
+    if ($decoded -is [array]) {
+        foreach ($value in $decoded) { $value }
+    } elseif ($null -ne $decoded) {
+        return $decoded
     }
 }
 
-function Get-GitHubReleaseHashesSha256 {
-    param([string]$Uri)
+function Test-ResolverArchitecture {
+    param([string]$Arch, [string]$Category)
 
-    $tempFile = [System.IO.Path]::GetTempFileName()
+    if ($Arch -eq 'x64' -and $script:NativeArch -eq 'x86') { return $false }
+    return $Category -ne 'Application' -or $IncludeBothAppArchitectures -or $Arch -eq $script:NativeArch
+}
+
+function New-ResolvedPackage {
+    param(
+        [string]$Name, [string]$Version, [string]$Arch, [string]$Url,
+        [ValidateSet('Runtime', 'Application')][string]$Category = 'Runtime',
+        [string]$InstallerType, [string]$InstallArgs, [string]$FileName,
+        [string]$ExpectedSha256, [string]$ExpectedSha512, [string]$HashOrigin,
+        [string]$Source, [string]$Company, [string]$Warning, [switch]$Disabled
+    )
+
+    $enabled = -not $Disabled
+    $hostExclusion = Get-SoftwareHostExclusionReason $Name $Arch $script:NativeArch
+    if ($enabled -and $hostExclusion) {
+        $enabled = $false
+        $Warning = "$Warning $hostExclusion".Trim()
+    } elseif ($enabled -and -not (Test-ResolverArchitecture -Arch $Arch -Category $Category)) {
+        $enabled = $false
+        $Warning = "$Warning Excluded by the Windows $script:NativeArch architecture policy.".Trim()
+    }
+    if ($enabled -and -not ($ExpectedSha256 -or $ExpectedSha512)) {
+        $enabled = $false
+        $Warning = "$Warning No verified checksum is available.".Trim()
+    }
+
+    return [pscustomobject][ordered]@{
+        id = New-SoftwareId -Name $Name -Version $Version -Arch $Arch
+        company = Resolve-CompanyName -Name $Name -Source $Source -Company $Company
+        name = $Name
+        version = $Version
+        arch = $Arch
+        installer_type = $InstallerType
+        url = $Url
+        file_name = $FileName
+        install_args = $InstallArgs
+        expected_sha256 = $ExpectedSha256
+        expected_sha512 = $ExpectedSha512
+        hash_origin = $HashOrigin
+        source = $Source
+        install = $enabled
+        warning = $Warning
+    }
+}
+
+function Save-VerifiedSoftwareDownload {
+    param([string]$Path, [string]$FileName, [string]$Hash)
+
+    $destination = Get-SoftwareCachePath $DownloadRoot ([pscustomobject]@{
+        file_name = $FileName
+        expected_sha256 = $Hash
+    })
+    $lock = Open-SoftwarePathLock $destination
     try {
-        $params = Get-WebRequestCommonParams -Uri $Uri
-        $params['OutFile'] = $tempFile
-        Invoke-WebRequest @params
-        $bytes = [System.IO.File]::ReadAllBytes($tempFile)
-        # GitHub serves PowerShell/PowerShell's hashes.sha256 release asset
-        # as UTF-16LE with a BOM (confirmed 2026-09-10) - decode explicitly
-        # rather than relying on Invoke-WebRequest's own text-encoding
-        # detection, which is not consistent across Windows PowerShell 5.1
-        # vs PowerShell 7+. Falls back to UTF-8 if no BOM is present, in
-        # case the asset's encoding ever changes.
-        if ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) {
-            return [System.Text.Encoding]::Unicode.GetString($bytes, 2, $bytes.Length - 2)
+        Confirm-SoftwareSafePath $destination
+        if (-not [IO.File]::Exists($destination) -or
+            (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash -ne $Hash) {
+            Move-SoftwareFileAtomic $Path $destination
         }
-        return [System.Text.Encoding]::UTF8.GetString($bytes)
+    } finally { $lock.Dispose() }
+}
+
+function Get-SignedDownloadHash {
+    param([object]$Package)
+
+    $policy = Get-SoftwarePublisherPolicy $Package
+    Confirm-SoftwareOrigin (Get-SoftwareHttpsUri $Package.url) $policy.Hosts
+    $temporary = New-SoftwareTemporaryDownloadPath $DownloadRoot $Package.file_name
+    try {
+        $null = Invoke-SoftwareRequest -Uri $Package.url -Destination $temporary -TimeoutSec 180 -AllowedHosts $policy.Hosts
+        Confirm-SoftwareSignature $temporary -ExpectedPublishers $policy.Publishers
+        if ($Package.name -ceq 'WireGuard') { Confirm-WireGuardMsi $temporary $Package }
+        $hash = (Get-FileHash -LiteralPath $temporary -Algorithm SHA256).Hash.ToLowerInvariant()
+        Save-VerifiedSoftwareDownload $temporary $Package.file_name $hash
+        return $hash
+    } finally {
+        if ([IO.File]::Exists($temporary)) { [IO.File]::Delete($temporary) }
     }
-    finally {
-        Remove-Item -LiteralPath $tempFile -Force -ErrorAction SilentlyContinue
+}
+
+function New-ResolvedDownload {
+    param(
+        [string]$Name, [string]$Version, [string]$Arch, [string[]]$Urls,
+        [ValidateSet('Runtime', 'Application')][string]$Category = 'Runtime',
+        [string]$InstallerType, [string]$InstallArgs, [string]$FileName, [string]$Source
+    )
+
+    $package = New-ResolvedPackage -Name $Name -Version $Version -Arch $Arch -Url $Urls[0] -Category $Category -InstallerType $InstallerType -InstallArgs $InstallArgs -FileName $FileName -Source $Source -Disabled
+    if (-not (Test-ResolverArchitecture -Arch $Arch -Category $Category)) {
+        $package.warning = "Excluded by the Windows $script:NativeArch architecture policy."
+        return $package
     }
+
+    $problems = [Collections.Generic.List[string]]::new()
+    foreach ($url in $Urls) {
+        $package.url = $url
+        try {
+            $package.expected_sha256 = Get-SignedDownloadHash $package
+            $package.hash_origin = 'download'
+            $package.install = $true
+            $package.warning = 'SHA256 computed after validating the expected Authenticode publisher.'
+            return $package
+        } catch {
+            $problems.Add($_.Exception.GetBaseException().Message)
+        }
+    }
+    $package.warning = 'Could not verify an installer: ' + ($problems -join ' ')
+    return $package
 }
 
 function Get-PropertyValue {
@@ -199,111 +191,6 @@ function Get-PropertyValue {
     }
 
     return $null
-}
-
-function ConvertTo-FlatArray {
-    param([object]$Value)
-
-    $items = @()
-    if ($null -eq $Value) {
-        return $items
-    }
-
-    if ($Value -is [System.Array]) {
-        foreach ($item in $Value) {
-            if ($item -is [System.Array]) {
-                foreach ($nested in $item) {
-                    $items += $nested
-                }
-            }
-            else {
-                $items += $item
-            }
-        }
-    }
-    else {
-        $items += $Value
-    }
-
-    return $items
-}
-
-function Get-FileNameFromUrl {
-    param(
-        [string]$Url,
-        [string]$Fallback
-    )
-
-    if ($Fallback) {
-        return $Fallback
-    }
-
-    try {
-        $name = [System.IO.Path]::GetFileName(([uri]$Url).AbsolutePath)
-        if ($name) {
-            return $name
-        }
-    }
-    catch {
-    }
-
-    return (($Url -replace '[^\w\.-]', '_') + '.download')
-}
-
-function Get-PackageField {
-    param(
-        [object]$Package,
-        [string]$Name,
-        [string]$Default = ''
-    )
-
-    $property = $Package.PSObject.Properties[$Name]
-    if ($property) {
-        return [string]$property.Value
-    }
-
-    return $Default
-}
-
-function ConvertTo-SafePathSegment {
-    param(
-        [string]$Value,
-        [string]$Fallback
-    )
-
-    $text = if ([string]::IsNullOrWhiteSpace($Value)) { $Fallback } else { $Value.Trim() }
-    $invalidChars = -join [System.IO.Path]::GetInvalidFileNameChars()
-    $invalidPattern = '[' + [regex]::Escape($invalidChars) + ']'
-    $text = [regex]::Replace($text, $invalidPattern, '-')
-    $text = [regex]::Replace($text, '[\x00-\x1F]', '-')
-    $text = [regex]::Replace($text, '\s+', ' ')
-    $text = $text.Trim().TrimEnd('.')
-
-    if ([string]::IsNullOrWhiteSpace($text)) {
-        return $Fallback
-    }
-
-    return $text
-}
-
-function Get-PackageDownloadPath {
-    param([object]$Package)
-
-    $company = Get-PackageField -Package $Package -Name 'company' -Default ''
-    if ([string]::IsNullOrWhiteSpace($company)) {
-        $company = Get-PackageField -Package $Package -Name 'source' -Default ''
-    }
-
-    $companySegment = ConvertTo-SafePathSegment -Value $company -Fallback 'unknown-company'
-    $productSegment = ConvertTo-SafePathSegment -Value (Get-PackageField -Package $Package -Name 'name' -Default '') -Fallback 'unknown-product'
-    $versionSegment = ConvertTo-SafePathSegment -Value (Get-PackageField -Package $Package -Name 'version' -Default '') -Fallback 'unknown-version'
-    $fileName = Get-FileNameFromUrl -Url (Get-PackageField -Package $Package -Name 'url' -Default '') -Fallback (Get-PackageField -Package $Package -Name 'file_name' -Default '')
-    $fileSegment = ConvertTo-SafePathSegment -Value $fileName -Fallback 'installer.download'
-
-    $companyPath = Join-Path $DownloadRoot $companySegment
-    $productPath = Join-Path $companyPath $productSegment
-    $versionPath = Join-Path $productPath $versionSegment
-    return Join-Path $versionPath $fileSegment
 }
 
 function New-SoftwareId {
@@ -357,801 +244,913 @@ function Resolve-CompanyName {
     return $Name
 }
 
-function Get-InstallerCachePath {
-    param(
-        [string]$Name,
-        [string]$Version,
-        [string]$Url,
-        [string]$FileName = '',
-        [string]$Source = '',
-        [string]$Company = ''
-    )
 
-    $package = [pscustomobject]@{
-        company   = Resolve-CompanyName -Name $Name -Source $Source -Company $Company
-        name      = $Name
-        version   = $Version
-        url       = $Url
-        file_name = Get-FileNameFromUrl -Url $Url -Fallback $FileName
+function Get-VcRedistArtifactVersion {
+    param([string]$Path, [string]$Arch)
+
+    $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($Path)
+    if ($info.ProductVersion -notmatch '^14\.\d+\.\d+\.\d+\z' -or
+        $info.ProductVersion -cne $info.FileVersion -or $info.OriginalFilename -ne "VC_redist.$Arch.exe" -or
+        $info.ProductName -notmatch "^Microsoft Visual C\+\+ .+Redistributable \($Arch\)") {
+        throw "Signed file is not a Visual C++ 14 $Arch redistributable with a full version."
     }
-
-    return Get-PackageDownloadPath -Package $package
+    return [version]$info.ProductVersion
 }
 
-function Get-Sha256FromDownload {
-    param(
-        [string]$Uri,
-        [string]$Destination,
-        [int]$TimeoutSec = 180
-    )
+function Get-VcRedistVersionedUri {
+    param([version]$Version, [string]$Arch)
 
-    $tempFile = ''
-    $backupFile = ''
+    if ($Version.Major -ne 14 -or $Version.Revision -lt 0) { throw 'Expected a four-part VC++ major 14 version.' }
+    $vs = switch ($Version.Minor) {
+        { $_ -ge 50 } { 18; break }
+        { $_ -ge 30 -and $_ -le 44 } { 17; break }
+        { $_ -ge 20 -and $_ -le 29 } { 16; break }
+        { $_ -ge 10 -and $_ -le 19 } { 15; break }
+        default { throw 'This VC++ release has no documented Microsoft version-specific URL pattern.' }
+    }
+    return "https://aka.ms/vs/$vs/release/$($Version.ToString(3))/VC_redist.$Arch.exe"
+}
+
+function Resolve-VcRedistCurrentPackage {
+    param([string]$Name, [string]$Arch, [string]$Source)
+
+    if (-not (Test-ResolverArchitecture $Arch 'Runtime')) {
+        return New-ResolvedPackage -Name $Name -Arch $Arch -Source $Source -Disabled -Warning "Excluded by the Windows $script:NativeArch architecture policy."
+    }
+    $version = ''
+    $fileName = "vc14_latest_$Arch.exe" # Preserve cache names for already verified releases.
+    $discovery = 'https://aka.ms/vc14/vc_redist.' + $Arch + '.exe'
+    $probe = New-SoftwareTemporaryDownloadPath $DownloadRoot $fileName
     try {
-        if ([string]::IsNullOrWhiteSpace($Destination)) {
-            throw 'Checksum download destination is required.'
+        $policy = Get-SoftwarePublisherPolicy ([pscustomobject]@{ name = $Name })
+        $null = Invoke-SoftwareRequest -Uri $discovery -Destination $probe -TimeoutSec 180 -AllowedHosts $policy.Hosts
+        Confirm-SoftwareSignature $probe -ExpectedPublishers $policy.Publishers
+        $version = Get-VcRedistArtifactVersion $probe $Arch
+        $url = Get-VcRedistVersionedUri $version $Arch
+        $hash = (Get-FileHash -LiteralPath $probe -Algorithm SHA256).Hash.ToLowerInvariant()
+        $pinned = New-SoftwareTemporaryDownloadPath $DownloadRoot $fileName
+        try {
+            $null = Invoke-SoftwareRequest -Uri $url -Destination $pinned -TimeoutSec 180 -AllowedHosts $policy.Hosts
+            if ((Get-FileHash -LiteralPath $pinned -Algorithm SHA256).Hash -cne $hash.ToUpperInvariant()) {
+                throw 'Microsoft version-specific URL did not return the same verified installer.'
+            }
+            Save-VerifiedSoftwareDownload $pinned $fileName $hash
+        } finally {
+            if ([IO.File]::Exists($pinned)) { [IO.File]::Delete($pinned) }
         }
-
-        $parent = Split-Path -Parent $Destination
-        if ([string]::IsNullOrWhiteSpace($parent)) {
-            throw "Checksum download destination has no parent directory: $Destination"
-        }
-        New-Item -ItemType Directory -Force -Path $parent | Out-Null
-
-        # Resolver runs always fetch the current URL rather than trusting an
-        # old cache entry. Keep the temporary file beside the cache target so
-        # a successful replacement cannot cross volumes. The existing cache
-        # file stays untouched until both the download and SHA-256 calculation
-        # succeed.
-        $tempFile = Join-Path $parent ('.{0}.{1}.partial' -f (Split-Path -Leaf $Destination), [guid]::NewGuid().ToString('N'))
-        $params = Get-WebRequestCommonParams -Uri $Uri
-        $params['TimeoutSec'] = $TimeoutSec
-        $params['OutFile'] = $tempFile
-        Write-Log -Level INFO -Message "Downloading to compute checksum: $Uri"
-        Invoke-WebRequest @params
-
-        $sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $tempFile).Hash.ToLowerInvariant()
-        if (Test-Path -LiteralPath $Destination) {
-            $backupFile = Join-Path $parent ('.{0}.{1}.backup' -f (Split-Path -Leaf $Destination), [guid]::NewGuid().ToString('N'))
-            [System.IO.File]::Replace($tempFile, $Destination, $backupFile)
-        }
-        else {
-            [System.IO.File]::Move($tempFile, $Destination)
-        }
-        $tempFile = ''
-
-        Write-Log -Level OK -Message "Cached checksum source at $Destination"
-        return $sha256
-    }
-    catch {
-        Write-Log -Level WARN -Message "Could not compute checksum for ${Uri}: $($_.Exception.Message)"
-        return ''
-    }
-    finally {
-        if ($tempFile) {
-            Remove-Item -LiteralPath $tempFile -Force -ErrorAction SilentlyContinue
-        }
-        if ($backupFile) {
-            Remove-Item -LiteralPath $backupFile -Force -ErrorAction SilentlyContinue
-        }
+        return New-ResolvedPackage -Name $Name -Version $version.ToString() -Arch $Arch -Url $url -InstallerType exe -InstallArgs '/install /quiet /norestart' `
+            -FileName $fileName -ExpectedSha256 $hash -HashOrigin download -Source $Source -Warning 'Version and SHA256 verified against the signed Microsoft installer and its version-specific URL.'
+    } catch {
+        return New-ResolvedPackage -Name $Name -Version "$version" -Arch $Arch -Source $Source -Disabled -Warning $_.Exception.GetBaseException().Message
+    } finally {
+        if ([IO.File]::Exists($probe)) { [IO.File]::Delete($probe) }
     }
 }
 
-function New-Package {
-    param(
-        [string]$Name,
-        [string]$Version,
-        [string]$Arch,
-        [string]$Url,
-        [ValidateSet('Runtime', 'Application')]
-        [string]$Category,
-        [string]$InstallerType,
-        [string]$InstallArgs = '',
-        [string]$FileName = '',
-        [string]$ExpectedSha256 = '',
-        [string]$Source = '',
-        [string]$Company = '',
-        [string]$Warning = '',
-        [bool]$Install = $true
+function Get-LegacyVcRedistPackages {
+    $legacy = @(
+        @('2008 SP1 MFC Security Update', '5/D/8/5D8C65CB-C849-4025-8E95-C3966CAFD8AE', 'vc2008_sp1_mfc', '8742bcbf24ef328a72d2a27b693cc7071e38d3bb4b9b44dec42aa3d2c8d61d92', 'c5e273a4a16ab4d5471e91c7477719a2f45ddadb76c7f98a38fa5074a6838654'),
+        @('2010 SP1 MFC Security Update', '1/6/5/165255E7-1014-4D0A-B094-B6A430A6BFFC', 'vc2010_sp1_mfc', '99dce3c841cc6028560830f7866c9ce2928c98cf3256892ef8e6cf755147b0d8', 'f3b7a76d84d23f91957aa18456a14b4e90609e4ce8194c5653384ed38dada6f3'),
+        @('2012 Update 4', '1/6/B/16B06F60-3B20-4FF2-B699-5E9B7962F9AE/VSU_4', 'vc2012_update4', 'b924ad8062eaf4e70437c8be50fa612162795ff0839479546ce907ffa8d6e386', '681be3e5ba9fd3da02c09d7e565adfa078640ed66a0d58583efad2c1e3cc4064'),
+        @('2013 12.0.40664.0', '', 'vc2013_12.0.40664', '53b605d1100ab0a88b867447bbf9274b5938125024ba01f5105a9e178a3dcdbd', 'a4bba7701e355ae29c403431f871a537897c363e215cafe706615e270984f17c')
     )
-
-    return [pscustomobject]@{
-        id              = New-SoftwareId -Name $Name -Version $Version -Arch $Arch
-        company         = Resolve-CompanyName -Name $Name -Source $Source -Company $Company
-        name            = $Name
-        version         = $Version
-        arch            = $Arch
-        category        = $Category
-        installer_type  = $InstallerType
-        url             = $Url
-        file_name       = (Get-FileNameFromUrl -Url $Url -Fallback $FileName)
-        install_args    = $InstallArgs
-        expected_sha256 = $ExpectedSha256
-        source          = $Source
-        install         = $Install
-        warning         = $Warning
-    }
-}
-
-function New-WarningPackage {
-    param(
-        [string]$Name,
-        [string]$Version,
-        [string]$Arch,
-        [ValidateSet('Runtime', 'Application')]
-        [string]$Category,
-        [string]$Warning,
-        [string]$Source = '',
-        [string]$Company = ''
-    )
-
-    return New-Package -Name $Name -Version $Version -Arch $Arch -Url '' -Category $Category -InstallerType '' -InstallArgs '' -FileName '' -ExpectedSha256 '' -Source $Source -Company $Company -Warning $Warning -Install $false
-}
-
-function Join-WarningText {
-    param(
-        [string]$Existing,
-        [string]$New
-    )
-
-    if ([string]::IsNullOrWhiteSpace($Existing)) {
-        return $New
-    }
-
-    if ([string]::IsNullOrWhiteSpace($New)) {
-        return $Existing
-    }
-
-    return "$Existing $New"
-}
-
-function Apply-InstallPolicy {
-    param([object[]]$Packages)
-
-    foreach ($package in $Packages) {
-        if ($package.arch -eq 'x64' -and -not $script:Is64BitOS) {
-            $package.install = $false
-            $package.warning = Join-WarningText -Existing $package.warning -New 'Skipped because x64 packages cannot be installed on a 32-bit OS.'
-            continue
-        }
-
-        if ($package.category -eq 'Application' -and -not $IncludeBothAppArchitectures -and $package.arch -and $package.arch -ne $script:NativeArch) {
-            $package.install = $false
-            $package.warning = Join-WarningText -Existing $package.warning -New "Skipped by application architecture policy. Native OS architecture is $script:NativeArch. Use -IncludeBothAppArchitectures to mark both app architectures for installation."
+    foreach ($definition in $legacy) {
+        foreach ($arch in @('x86', 'x64')) {
+            if ($definition[1]) {
+                $url = "https://download.microsoft.com/download/$($definition[1])/vcredist_$arch.exe"
+            } else {
+                $url = 'https://aka.ms/highdpimfc2013{0}enu' -f $arch
+            }
+            $hash = if ($arch -eq 'x86') { $definition[3] } else { $definition[4] }
+            New-ResolvedPackage -Name 'Microsoft Visual C++ Redistributable' -Version $definition[0] -Arch $arch -Url $url -InstallerType exe -InstallArgs '/q /norestart' -FileName "$($definition[2])_$arch.exe" -ExpectedSha256 $hash -HashOrigin catalog -Source Microsoft -Disabled:(-not $IncludeLegacy) -Warning 'Unsupported legacy redistributable. To enable the legacy set, resolve with -IncludeLegacy.'
         }
     }
-
-    return $Packages
-}
-
-function Select-DotNetFile {
-    param(
-        [object[]]$Files,
-        [string]$Rid
-    )
-
-    return @($Files | Where-Object {
-        $_.rid -eq $Rid -and $_.url -and $_.name -match '\.exe$'
-    } | Select-Object -First 1)
 }
 
 function Resolve-VcRedistPackages {
-    $packages = @()
-    $legacyWarning = 'Legacy VC++ 2008/2010/2012/2013 redistributable is unsupported by Microsoft; included because it was requested.'
-    # Microsoft does not publish an official checksum for any of these -
-    # the 8 legacy entries below sit at permanently fixed, versioned URLs
-    # (GUID-keyed download.microsoft.com paths, or a specific aka.ms alias
-    # tied to one exact release, never updated in place) so their hash is
-    # hardcoded once (computed 2026-09-10 from a direct download of each
-    # exact URL) rather than re-downloaded on every resolve.ps1 run. The
-    # two "v14 latest" entries are a genuinely rolling alias instead
-    # (aka.ms/vc14/... is Microsoft's actual "whatever is current" link,
-    # confirmed to be updated in place over time) - those two are hashed
-    # fresh below instead of hardcoded, since a hardcoded value here would
-    # silently go stale the next time Microsoft ships an update through it.
-    $staticHashes = @{
-        'vc2008_sp1_mfc_x86.exe'    = '8742bcbf24ef328a72d2a27b693cc7071e38d3bb4b9b44dec42aa3d2c8d61d92'
-        'vc2008_sp1_mfc_x64.exe'    = 'c5e273a4a16ab4d5471e91c7477719a2f45ddadb76c7f98a38fa5074a6838654'
-        'vc2010_sp1_mfc_x86.exe'    = '99dce3c841cc6028560830f7866c9ce2928c98cf3256892ef8e6cf755147b0d8'
-        'vc2010_sp1_mfc_x64.exe'    = 'f3b7a76d84d23f91957aa18456a14b4e90609e4ce8194c5653384ed38dada6f3'
-        'vc2012_update4_x86.exe'    = 'b924ad8062eaf4e70437c8be50fa612162795ff0839479546ce907ffa8d6e386'
-        'vc2012_update4_x64.exe'    = '681be3e5ba9fd3da02c09d7e565adfa078640ed66a0d58583efad2c1e3cc4064'
-        'vc2013_12.0.40664_x86.exe' = '53b605d1100ab0a88b867447bbf9274b5938125024ba01f5105a9e178a3dcdbd'
-        'vc2013_12.0.40664_x64.exe' = 'a4bba7701e355ae29c403431f871a537897c363e215cafe706615e270984f17c'
+    Get-LegacyVcRedistPackages
+    foreach ($arch in @('x86', 'x64')) {
+        Resolve-VcRedistCurrentPackage 'Microsoft Visual C++ Redistributable' $arch 'Microsoft'
     }
-    $staticProvenance = ' SHA256 computed 2026-09-10 from a direct download of this exact URL (Microsoft does not publish an official checksum for this file).'
+}
 
-    $definitions = @(
-        @{ Version = '2008 SP1 MFC Security Update'; Arch = 'x86'; Url = 'https://download.microsoft.com/download/5/D/8/5D8C65CB-C849-4025-8E95-C3966CAFD8AE/vcredist_x86.exe'; FileName = 'vc2008_sp1_mfc_x86.exe'; Args = '/q /norestart'; Warning = $legacyWarning; Rolling = $false },
-        @{ Version = '2008 SP1 MFC Security Update'; Arch = 'x64'; Url = 'https://download.microsoft.com/download/5/D/8/5D8C65CB-C849-4025-8E95-C3966CAFD8AE/vcredist_x64.exe'; FileName = 'vc2008_sp1_mfc_x64.exe'; Args = '/q /norestart'; Warning = $legacyWarning; Rolling = $false },
-        @{ Version = '2010 SP1 MFC Security Update'; Arch = 'x86'; Url = 'https://download.microsoft.com/download/1/6/5/165255E7-1014-4D0A-B094-B6A430A6BFFC/vcredist_x86.exe'; FileName = 'vc2010_sp1_mfc_x86.exe'; Args = '/q /norestart'; Warning = $legacyWarning; Rolling = $false },
-        @{ Version = '2010 SP1 MFC Security Update'; Arch = 'x64'; Url = 'https://download.microsoft.com/download/1/6/5/165255E7-1014-4D0A-B094-B6A430A6BFFC/vcredist_x64.exe'; FileName = 'vc2010_sp1_mfc_x64.exe'; Args = '/q /norestart'; Warning = $legacyWarning; Rolling = $false },
-        @{ Version = '2012 Update 4'; Arch = 'x86'; Url = 'https://download.microsoft.com/download/1/6/B/16B06F60-3B20-4FF2-B699-5E9B7962F9AE/VSU_4/vcredist_x86.exe'; FileName = 'vc2012_update4_x86.exe'; Args = '/q /norestart'; Warning = $legacyWarning; Rolling = $false },
-        @{ Version = '2012 Update 4'; Arch = 'x64'; Url = 'https://download.microsoft.com/download/1/6/B/16B06F60-3B20-4FF2-B699-5E9B7962F9AE/VSU_4/vcredist_x64.exe'; FileName = 'vc2012_update4_x64.exe'; Args = '/q /norestart'; Warning = $legacyWarning; Rolling = $false },
-        @{ Version = '2013 12.0.40664.0'; Arch = 'x86'; Url = 'https://aka.ms/highdpimfc2013x86enu'; FileName = 'vc2013_12.0.40664_x86.exe'; Args = '/q /norestart'; Warning = $legacyWarning; Rolling = $false },
-        @{ Version = '2013 12.0.40664.0'; Arch = 'x64'; Url = 'https://aka.ms/highdpimfc2013x64enu'; FileName = 'vc2013_12.0.40664_x64.exe'; Args = '/q /norestart'; Warning = $legacyWarning; Rolling = $false },
-        @{ Version = 'v14 latest'; Arch = 'x86'; Url = 'https://aka.ms/vc14/vc_redist.x86.exe'; FileName = 'vc14_latest_x86.exe'; Args = '/install /quiet /norestart'; Warning = ''; Rolling = $true },
-        @{ Version = 'v14 latest'; Arch = 'x64'; Url = 'https://aka.ms/vc14/vc_redist.x64.exe'; FileName = 'vc14_latest_x64.exe'; Args = '/install /quiet /norestart'; Warning = ''; Rolling = $true }
-    )
+function Invoke-DotNetJson {
+    param([string]$Uri, [string[]]$AllowedHosts)
 
-    foreach ($definition in $definitions) {
-        $sha = ''
-        $warning = $definition.Warning
-        if ($definition.Rolling) {
-            $sha = Get-Sha256FromDownload -Uri $definition.Url -Destination (Get-InstallerCachePath -Name 'Microsoft Visual C++ Redistributable' -Version $definition.Version -Url $definition.Url -FileName $definition.FileName -Source 'Microsoft')
-            if ($sha) {
-                $warning = 'SHA256 computed from a direct download of this exact URL at resolve time (Microsoft does not publish an official checksum, and this alias is updated in place, so unlike the legacy entries above this is re-hashed on every run rather than hardcoded).'
-            }
+    $address = Get-SoftwareHttpsUri $Uri
+    Confirm-SoftwareOrigin $address $AllowedHosts
+    if ($address.IdnHost -eq 'builds.dotnet.microsoft.com') {
+        $mirror = 'https://dotnetcli.blob.core.windows.net' + $address.PathAndQuery
+        try { return Invoke-Json $mirror -AllowedHosts $AllowedHosts } catch {
+            Write-ResolveLog WARN 'The official .NET mirror is unavailable. Trying builds.dotnet.microsoft.com.'
         }
-        else {
-            $sha = $staticHashes[$definition.FileName]
-            if ($sha) {
-                $warning = "$($definition.Warning)$staticProvenance".Trim()
-            }
-        }
-
-        $packages += New-Package -Name 'Microsoft Visual C++ Redistributable' -Version $definition.Version -Arch $definition.Arch -Url $definition.Url -Category Runtime -InstallerType exe -InstallArgs $definition.Args -FileName $definition.FileName -Source 'Microsoft' -Warning $warning -ExpectedSha256 $sha
     }
+    return Invoke-Json $address.AbsoluteUri -AllowedHosts $AllowedHosts
+}
 
-    return $packages
+function Get-DotNetWindowsArchitectures {
+    param([string]$Uri, [string]$Version, [string[]]$AllowedHosts)
+
+    $policy = Invoke-DotNetJson $Uri -AllowedHosts $AllowedHosts
+    $windows = @((Get-PropertyValue $policy 'families') | ForEach-Object {
+        Get-PropertyValue $_ 'distributions'
+    } | Where-Object { (Get-PropertyValue $_ 'id') -ceq 'windows' })
+    if ((Get-PropertyValue $policy 'channel-version') -cne $Version -or $windows.Count -ne 1) {
+        throw 'Microsoft Windows architecture metadata is missing or belongs to a different .NET channel.'
+    }
+    $architectures = $windows[0].PSObject.Properties['architectures']
+    if (-not $architectures -or $architectures.Value -isnot [array] -or -not $architectures.Value.Count -or
+        @($architectures.Value | Where-Object { $_ -isnot [string] -or $_ -notin @('x86', 'x64', 'arm64') }).Count) {
+        throw 'Microsoft Windows architecture metadata is invalid.'
+    }
+    return $architectures.Value
 }
 
 function Resolve-DotNetPackages {
-    $packages = @()
-    $channels = @('5.0', '6.0', '7.0', '8.0', '9.0', '10.0')
-    $rids = @{ x86 = 'win-x86'; x64 = 'win-x64' }
-    $indexUrl = 'https://builds.dotnet.microsoft.com/dotnet/release-metadata/releases-index.json'
-    $index = Invoke-Json -Uri $indexUrl
+    $source = '.NET releases-index'
+    $requiredChannels = $script:RequiredDotNetChannels
+    $legacyChannels = @('5.0', '6.0', '7.0', '8.0', '9.0')
+    $script:RetiredDotNetChannels = @()
+    $script:UnsupportedDotNetPackages = @{}
+    $metadataHosts = @('builds.dotnet.microsoft.com', 'dotnetcli.blob.core.windows.net')
+    $index = Invoke-DotNetJson 'https://builds.dotnet.microsoft.com/dotnet/release-metadata/releases-index.json' -AllowedHosts $metadataHosts
+    $rawChannels = $index.PSObject.Properties['releases-index']
+    if (-not $rawChannels -or $rawChannels.Value -isnot [array] -or -not $rawChannels.Value.Count) {
+        throw 'The .NET release index has no channel list.'
+    }
+    $seen = @{}
+    $channels = @(foreach ($channel in $rawChannels.Value) {
+        $version = Get-PropertyValue $channel 'channel-version'
+        $product = Get-PropertyValue $channel 'product'
+        $phase = Get-PropertyValue $channel 'support-phase'
+        if ($version -isnot [string] -or $version -cnotmatch '^\d+\.\d+\z' -or
+            $product -isnot [string] -or -not $product.Trim() -or
+            $phase -isnot [string] -or $phase -cnotin @('preview', 'go-live', 'active', 'maintenance', 'eol') -or
+            $seen.ContainsKey($version)) {
+            throw "Invalid or repeated .NET channel record '$version' in the release index."
+        }
+        $seen[$version] = $true
+        if ($product -ceq '.NET' -and ($version -cin $requiredChannels -or $version -cin $legacyChannels)) { $channel }
+    })
+    foreach ($required in $requiredChannels) {
+        if ($required -notin @($channels | ForEach-Object 'channel-version')) { throw "Required .NET channel $required is missing from the release index." }
+    }
+    $supported = @($channels | Where-Object { $_.'support-phase' -in @('active', 'maintenance') })
+    $legacy = @($channels | Where-Object { $_.'support-phase' -eq 'eol' })
+    $script:RetiredDotNetChannels = @($legacy | ForEach-Object 'channel-version')
+    if (-not $supported.Count) { throw 'No supported .NET channels were found in the release index.' }
 
-    foreach ($channel in $channels) {
-        $channelEntry = @($index.'releases-index' | Where-Object { $_.'channel-version' -eq $channel } | Select-Object -First 1)
-        if (-not $channelEntry) {
-            $message = "No .NET releases-index entry for channel $channel."
-            Write-Log -Level WARN -Message $message
-            $packages += New-WarningPackage -Name ".NET $channel" -Version $channel -Arch '' -Category Runtime -Warning $message -Source '.NET releases-index'
+    foreach ($channel in ($supported + $legacy)) {
+        $version = $channel.'channel-version'
+        $isLegacy = $channel.'support-phase' -eq 'eol'
+        if ($isLegacy -and -not $IncludeLegacy) {
+            New-ResolvedPackage -Name ".NET $version" -Version $version -Source $source -Disabled -Warning 'Unsupported channel. To enable the legacy set, resolve with -IncludeLegacy.'
             continue
         }
 
-        $channelWarning = ''
-        if ($channelEntry.'support-phase' -eq 'eol') {
-            $channelWarning = ".NET $channel is EOL (EOL date: $($channelEntry.'eol-date')). Installing because it was requested."
-            Write-Log -Level WARN -Message $channelWarning
+        $architectures = @('x86', 'x64')
+        $names = @(".NET SDK $version", ".NET Desktop Runtime $version")
+        $latestRelease = Get-PropertyValue $channel 'latest-release'
+        $latestSdk = Get-PropertyValue $channel 'latest-sdk'
+        try {
+            if (-not $isLegacy) {
+                $architectures = @(Get-DotNetWindowsArchitectures (Get-PropertyValue $channel 'supported-os.json') $version $metadataHosts)
+            }
+            $applicable = @($architectures | Where-Object { $_ -in @('x86', 'x64') -and (Test-ResolverArchitecture $_ 'Runtime') })
+            if ($applicable.Count -or -not $isLegacy) {
+                $releases = Invoke-DotNetJson $channel.'releases.json' -AllowedHosts $metadataHosts
+                $versionPattern = '^' + [regex]::Escape($version) + '\.[0-9]+$'
+                if ($latestRelease -cnotmatch $versionPattern -or $latestSdk -cnotmatch $versionPattern) {
+                    throw 'The latest release or SDK version does not match the channel.'
+                }
+                $release = (Get-PropertyValue $releases 'releases') | Where-Object { (Get-PropertyValue $_ 'release-version') -eq $latestRelease } | Select-Object -First 1
+                $allSdks = @((Get-PropertyValue $releases 'releases') | ForEach-Object { Get-PropertyValue $_ 'sdks' })
+                $sdk = $allSdks | Where-Object { (Get-PropertyValue $_ 'version') -eq $latestSdk } | Select-Object -First 1
+                if (-not $release -or -not $sdk) { throw 'The latest release or SDK is missing from channel metadata.' }
+            } else {
+                $release = $null
+                $sdk = $null
+            }
+        } catch {
+            $reason = ".NET $version metadata failed: $($_.Exception.GetBaseException().Message)"
+            if (-not $isLegacy) { $script:RequiredResolverErrors.Add($reason) }
+            New-ResolvedPackage -Name ".NET $version" -Version $version -Source $source -Disabled -Warning $reason
+            continue
         }
 
-        $releaseData = Invoke-Json -Uri $channelEntry.'releases.json'
-        $release = @($releaseData.releases | Where-Object { $_.'release-version' -eq $channelEntry.'latest-release' } | Select-Object -First 1)
-        if (-not $release) {
-            Write-Log -Level WARN -Message "No release entry matching latest-release ($($channelEntry.'latest-release')) for channel $channel; falling back to the first listed release."
-            $release = @($releaseData.releases | Select-Object -First 1)
-        }
-
-        $sdk = @($release.sdks | Where-Object { $_.version -eq $channelEntry.'latest-sdk' } | Select-Object -First 1)
-        if (-not $sdk) {
-            $sdk = @($release.sdks | Select-Object -First 1)
-        }
-
-        foreach ($arch in @('x86', 'x64')) {
-            $rid = $rids[$arch]
-
-            if ($sdk -and $sdk.files) {
-                $sdkFile = Select-DotNetFile -Files $sdk.files -Rid $rid
-                if ($sdkFile) {
-                    # $sdkFile.hash from releases.json is SHA-512 (128 hex
-                    # chars), not SHA-256 - install.ps1's Test-FileSha256
-                    # expects the latter, so that field can't be used here
-                    # directly. Hash the download ourselves instead, same
-                    # as every other resolver with no usable vendor SHA256.
-                    $sdkSha = Get-Sha256FromDownload -Uri $sdkFile.url -Destination (Get-InstallerCachePath -Name ".NET SDK $channel" -Version $sdk.version -Url $sdkFile.url -Source '.NET releases-index')
-                    $sdkWarning = if ($sdkSha) { "$channelWarning SHA256 computed from a direct download of this exact URL at resolve time (releases-index.json only publishes a SHA-512 hash, not SHA-256).".Trim() } else { $channelWarning }
-                    $packages += New-Package -Name ".NET SDK $channel" -Version $sdk.version -Arch $arch -Url $sdkFile.url -Category Runtime -InstallerType exe -InstallArgs '/install /quiet /norestart' -ExpectedSha256 $sdkSha -Source '.NET releases-index' -Warning $sdkWarning
+        foreach ($component in @(
+            @{ Name = $names[0]; Data = $sdk; Stem = 'dotnet-sdk'; Version = $latestSdk },
+            @{ Name = $names[1]; Data = (Get-PropertyValue $release 'windowsdesktop'); Stem = 'windowsdesktop-runtime'; Version = $latestRelease }
+        )) {
+            $filesProperty = if ($component.Data) { $component.Data.PSObject.Properties['files'] }
+            if (-not $filesProperty -or $filesProperty.Value -isnot [array] -or
+                (Get-PropertyValue $component.Data 'version') -cne $component.Version) {
+                $reason = "$($component.Name): Microsoft release metadata has a missing or invalid installer list or version."
+                if (-not $isLegacy) { $script:RequiredResolverErrors.Add($reason) }
+                foreach ($arch in @('x86', 'x64')) {
+                    New-ResolvedPackage -Name $component.Name -Version $version -Arch $arch -Source $source -Disabled -Warning $reason
                 }
-                else {
-                    $message = "No .NET SDK installer found for $channel $rid."
-                    Write-Log -Level WARN -Message $message
-                    $packages += New-WarningPackage -Name ".NET SDK $channel" -Version $channelEntry.'latest-sdk' -Arch $arch -Category Runtime -Warning $message -Source $channelEntry.'releases.json'
-                }
+                continue
             }
-            else {
-                $message = "No .NET SDK metadata found for channel $channel."
-                Write-Log -Level WARN -Message $message
-                $packages += New-WarningPackage -Name ".NET SDK $channel" -Version $channelEntry.'latest-sdk' -Arch $arch -Category Runtime -Warning $message -Source $channelEntry.'releases.json'
-            }
-
-            if ($release.windowsdesktop -and $release.windowsdesktop.files) {
-                $desktopFile = Select-DotNetFile -Files $release.windowsdesktop.files -Rid $rid
-                if ($desktopFile) {
-                    # Same reasoning as the SDK above - releases.json's
-                    # .hash field is SHA-512, not the SHA-256 install.ps1
-                    # expects.
-                    $desktopSha = Get-Sha256FromDownload -Uri $desktopFile.url -Destination (Get-InstallerCachePath -Name ".NET Desktop Runtime $channel" -Version $release.windowsdesktop.version -Url $desktopFile.url -Source '.NET releases-index')
-                    $desktopWarning = if ($desktopSha) { "$channelWarning SHA256 computed from a direct download of this exact URL at resolve time (releases-index.json only publishes a SHA-512 hash, not SHA-256).".Trim() } else { $channelWarning }
-                    $packages += New-Package -Name ".NET Desktop Runtime $channel" -Version $release.windowsdesktop.version -Arch $arch -Url $desktopFile.url -Category Runtime -InstallerType exe -InstallArgs '/install /quiet /norestart' -ExpectedSha256 $desktopSha -Source '.NET releases-index' -Warning $desktopWarning
+            foreach ($arch in @('x86', 'x64')) {
+                if (-not (Test-ResolverArchitecture $arch 'Runtime')) {
+                    New-ResolvedPackage -Name $component.Name -Version $version -Arch $arch -Source $source -Disabled -Warning "Excluded by the Windows $script:NativeArch architecture policy."
+                    continue
                 }
-                else {
-                    $message = "No .NET Desktop Runtime installer found for $channel $rid."
-                    Write-Log -Level WARN -Message $message
-                    $packages += New-WarningPackage -Name ".NET Desktop Runtime $channel" -Version $channelEntry.'latest-runtime' -Arch $arch -Category Runtime -Warning $message -Source $channelEntry.'releases.json'
+                $files = @($filesProperty.Value | Where-Object {
+                    (Get-PropertyValue $_ 'rid') -ceq "win-$arch" -and
+                        (Get-PropertyValue $_ 'name') -ceq "$($component.Stem)-win-$arch.exe"
+                })
+                if ($arch -notin $architectures) {
+                    if ($files.Count) {
+                        $reason = "$($component.Name) Windows ${arch}: Microsoft support and release metadata disagree on this architecture."
+                        $script:RequiredResolverErrors.Add($reason)
+                    } else {
+                        $reason = 'Microsoft declares this Windows architecture unsupported for this channel, and the release has no Windows installer for it.'
+                        $script:UnsupportedDotNetPackages["$($component.Name)|$arch"] = $true
+                    }
+                    New-ResolvedPackage -Name $component.Name -Version $version -Arch $arch -Source $source -Disabled -Warning $reason
+                    continue
                 }
-            }
-            else {
-                $message = "No .NET Desktop Runtime metadata found for channel $channel."
-                Write-Log -Level WARN -Message $message
-                $packages += New-WarningPackage -Name ".NET Desktop Runtime $channel" -Version $channelEntry.'latest-runtime' -Arch $arch -Category Runtime -Warning $message -Source $channelEntry.'releases.json'
+                try {
+                    if ($files.Count -ne 1) { throw 'Expected one installer in channel metadata.' }
+                    $hash = Get-PropertyValue $files[0] 'hash'
+                    $url = Get-PropertyValue $files[0] 'url'
+                    $fileVersion = Get-PropertyValue $component.Data 'version'
+                    if ($hash -notmatch '^[a-fA-F0-9]{128}\z') { throw 'Published SHA512 digest is missing or invalid.' }
+                    $fileUri = Get-SoftwareHttpsUri $url
+                    Confirm-SoftwareOrigin $fileUri @(Get-SoftwareVendorHosts $component.Name)
+                    $fileName = [IO.Path]::GetFileName($fileUri.AbsolutePath)
+                    if ($fileName -cne "$($component.Stem)-$fileVersion-win-$arch.exe") { throw 'The installer URL does not match the product, version and Windows architecture.' }
+                } catch {
+                    $reason = "$($component.Name) Windows ${arch}: $($_.Exception.GetBaseException().Message)"
+                    if (-not $isLegacy -and $arch -eq $script:NativeArch) { $script:RequiredResolverErrors.Add($reason) }
+                    New-ResolvedPackage -Name $component.Name -Version $version -Arch $arch -Source $source -Disabled -Warning $reason
+                    continue
+                }
+                $warning = if ($isLegacy) { 'Unsupported legacy .NET channel.' } else { '' }
+                New-ResolvedPackage -Name $component.Name -Version $fileVersion -Arch $arch -Url $url -InstallerType exe -InstallArgs '/install /quiet /norestart' -FileName $fileName -ExpectedSha512 $hash -HashOrigin vendor -Source $source -Warning $warning
             }
         }
     }
+}
 
-    return $packages
+function Get-TemurinArtifactIdentity {
+    param([object]$Asset, [int]$Major)
+
+    $metadata = Get-PropertyValue $Asset 'version'
+    $numbers = @{}
+    foreach ($field in @('major', 'minor', 'security', 'patch', 'build')) {
+        $value = Get-PropertyValue $metadata $field
+        if ($field -eq 'patch' -and $null -eq $value) { $value = 0 }
+        if ("$value" -notmatch '^\d{1,6}\z') { throw "Invalid Adoptium version field '$field'." }
+        $numbers[$field] = [int]$value
+    }
+    if ($numbers.major -ne $Major) { throw 'Adoptium version does not match the requested Java major.' }
+    $base = '{0}.{1}.{2}' -f $numbers.major, $numbers.minor, $numbers.security
+    if ($Major -eq 8) {
+        if ($numbers.minor -ne 0 -or $numbers.patch -ne 0) { throw 'Invalid Java 8 release version.' }
+        $stamp = '8u{0}b{1:D2}' -f $numbers.security, $numbers.build
+        $tag = 'jdk8u{0}-b{1:D2}' -f $numbers.security, $numbers.build
+        $openjdk = '1.8.0_{0}-b{1:D2}' -f $numbers.security, $numbers.build
+    } else {
+        $releaseNumber = if ($numbers.patch) { "$base.$($numbers.patch)" } else { $base }
+        $stamp = "${releaseNumber}_$($numbers.build)"
+        $openjdk = "${releaseNumber}+$($numbers.build)"
+        $tag = "jdk-$openjdk"
+    }
+    $encodedBuild = ([long]$numbers.patch * 100000000) + $numbers.build
+    $semver = "${base}+$encodedBuild"
+    $optional = Get-PropertyValue $metadata 'optional'
+    if ($optional -ceq 'LTS') { $openjdk += '-LTS'; $semver += '.0.LTS' }
+    if ((Get-PropertyValue $Asset 'release_name') -cne $tag -or (Get-PropertyValue $metadata 'openjdk_version') -cne $openjdk -or
+        (Get-PropertyValue $metadata 'semver') -cne $semver) {
+        throw 'Adoptium version fields and release tag do not identify the same release.'
+    }
+    return [pscustomobject]@{ Stamp = $stamp; Tag = $tag; Version = $semver }
 }
 
 function Resolve-TemurinPackages {
-    $packages = @()
-    $majors = @(8, 11, 17, 21, 25)
-    $imageTypes = @('jdk', 'jre')
-    $archCandidates = @{
-        x64 = @('x64')
-        x86 = @('x32', 'x86')
-    }
-
-    foreach ($major in $majors) {
-        foreach ($imageType in $imageTypes) {
+    $source = 'Adoptium API'
+    foreach ($major in $script:TemurinMajors) {
+        foreach ($imageType in @('jdk', 'jre')) {
             foreach ($arch in @('x86', 'x64')) {
-                $assets = @()
-                $lastError = $null
-
-                foreach ($apiArch in $archCandidates[$arch]) {
+                $name = "Eclipse Temurin $($imageType.ToUpperInvariant()) $major"
+                $apiArchs = if ($arch -eq 'x86') { @('x32', 'x86') } else { @('x64') }
+                $asset = $null
+                $reason = 'No Windows installer is available.'
+                foreach ($apiArch in $apiArchs) {
                     $uri = "https://api.adoptium.net/v3/assets/latest/$major/hotspot?architecture=$apiArch&heap_size=normal&image_type=$imageType&jvm_impl=hotspot&os=windows&vendor=eclipse"
                     try {
-                        $assets = @(ConvertTo-FlatArray -Value (Invoke-Json -Uri $uri))
-                        if ($assets.Count -gt 0) {
-                            break
-                        }
-                    }
-                    catch {
-                        $lastError = $_.Exception.Message
-                    }
+                        $asset = Invoke-Json $uri -AllowedHosts 'api.adoptium.net' | Where-Object {
+                            $binary = Get-PropertyValue $_ 'binary'
+                            $installer = Get-PropertyValue $binary 'installer'
+                            (Get-PropertyValue $binary 'os') -ceq 'windows' -and
+                                (Get-PropertyValue $binary 'image_type') -ceq $imageType -and
+                                (Get-PropertyValue $binary 'architecture') -in $apiArchs -and
+                                (Get-PropertyValue $installer 'link') -and
+                                (Get-PropertyValue $installer 'checksum') -match '^[a-fA-F0-9]{64}\z'
+                        } | Select-Object -First 1
+                        if ($asset) { break }
+                    } catch { $reason = $_.Exception.GetBaseException().Message }
                 }
-
-                if ($assets.Count -eq 0) {
-                    $message = "No Temurin $major $imageType installer found for $arch."
-                    if ($lastError) {
-                        $message = "$message Last error: $lastError"
-                    }
-                    Write-Log -Level WARN -Message $message
-                    $packages += New-WarningPackage -Name "Eclipse Temurin $($imageType.ToUpperInvariant()) $major" -Version "$major" -Arch $arch -Category Runtime -Warning $message -Source 'Adoptium API'
-                    continue
-                }
-
-                $asset = $assets | Where-Object {
-                    $binary = Get-PropertyValue -InputObject $_ -Name 'binary'
-                    $installer = Get-PropertyValue -InputObject $binary -Name 'installer'
-                    $link = Get-PropertyValue -InputObject $installer -Name 'link'
-                    [bool]$link
-                } | Select-Object -First 1
-
                 if (-not $asset) {
-                    $message = "Temurin $major $imageType $arch has no Windows installer asset."
-                    Write-Log -Level WARN -Message $message
-                    $packages += New-WarningPackage -Name "Eclipse Temurin $($imageType.ToUpperInvariant()) $major" -Version "$major" -Arch $arch -Category Runtime -Warning $message -Source 'Adoptium API'
+                    New-ResolvedPackage -Name $name -Version "$major" -Arch $arch -Source $source -Disabled -Warning $reason
                     continue
                 }
 
-                $binary = Get-PropertyValue -InputObject $asset -Name 'binary'
-                $installer = Get-PropertyValue -InputObject $binary -Name 'installer'
-                $versionInfo = Get-PropertyValue -InputObject $asset -Name 'version'
-                $versionSemver = Get-PropertyValue -InputObject $versionInfo -Name 'semver'
-                $version = if ($versionSemver) { $versionSemver } else { "$major" }
-                $type = if ($installer.name -match '\.msi$') { 'msi' } else { 'exe' }
-                $args = if ($type -eq 'exe') { '/quiet /norestart' } else { '' }
-                $name = "Eclipse Temurin $($imageType.ToUpperInvariant()) $major"
-
-                $packages += New-Package -Name $name -Version $version -Arch $arch -Url $installer.link -Category Runtime -InstallerType $type -InstallArgs $args -FileName $installer.name -ExpectedSha256 $installer.checksum -Source 'Adoptium API'
+                try {
+                    $installer = $asset.binary.installer
+                    $file = [string](Get-PropertyValue $installer 'name')
+                    $type = [IO.Path]::GetExtension($file).TrimStart('.').ToLowerInvariant()
+                    $fileArch = if ($arch -eq 'x86') { 'x86-32' } else { 'x64' }
+                    $identity = Get-TemurinArtifactIdentity $asset $major
+                    if ($type -notin @('exe', 'msi') -or $file -cne "OpenJDK${major}U-${imageType}_${fileArch}_windows_hotspot_$($identity.Stamp).$type") {
+                        throw 'Installer name does not match the requested Java release, architecture or image type.'
+                    }
+                    $url = Get-SoftwareHttpsUri $installer.link
+                    Confirm-SoftwareOrigin $url 'github.com'
+                    if ([uri]::UnescapeDataString($url.AbsolutePath) -cne "/adoptium/temurin${major}-binaries/releases/download/$($identity.Tag)/$file") {
+                        throw 'Installer link does not match the Adoptium release asset.'
+                    }
+                    $args = if ($type -eq 'exe') { '/quiet /norestart' } else { '' }
+                    New-ResolvedPackage -Name $name -Version $identity.Version -Arch $arch -Url $url.AbsoluteUri -InstallerType $type -InstallArgs $args -FileName $file -ExpectedSha256 $installer.checksum -HashOrigin vendor -Source $source
+                } catch {
+                    New-ResolvedPackage -Name $name -Version "$major" -Arch $arch -Source $source -Disabled -Warning $_.Exception.GetBaseException().Message
+                }
             }
         }
     }
+}
 
-    return $packages
+function Get-GitHubReleaseAssetUri {
+    param([object]$Asset, [string]$Repository, [string]$Tag, [string]$Name)
+
+    $url = Get-SoftwareHttpsUri (Get-PropertyValue $Asset 'browser_download_url')
+    Confirm-SoftwareOrigin $url 'github.com'
+    $expectedPath = "/$Repository/releases/download/$Tag/$Name"
+    if ($url.AbsolutePath -cne $expectedPath) { throw 'Asset URL does not match its repository, tag and file name.' }
+    return $url.AbsoluteUri
 }
 
 function Resolve-SevenZipPackages {
-    $packages = @()
-    $page = 'https://www.7-zip.org/download.html'
-    $html = Invoke-WebText -Uri $page
-    $versionMatch = [regex]::Match($html, 'Download 7-Zip\s+([0-9.]+)')
-
-    if (-not $versionMatch.Success) {
-        throw 'Could not determine latest 7-Zip version.'
-    }
-
-    $version = $versionMatch.Groups[1].Value
-    $versionCompact = $version -replace '\.', ''
-    $hrefMatches = [regex]::Matches($html, 'href=["''](?<href>[^"'']*7z' + [regex]::Escape($versionCompact) + '[^"'']*?\.exe)["'']', 'IgnoreCase')
-    $hrefs = @($hrefMatches | ForEach-Object { $_.Groups['href'].Value })
-
+    $source = '7-Zip GitHub release'
+    $release = Get-PublishedGitHubReleases 'https://api.github.com/repos/ip7z/7zip/releases' | Where-Object { $_.tag_name -cmatch '^v?26\.\d+\z' } |
+        Sort-Object { [version]$_.tag_name.TrimStart('v') } -Descending | Select-Object -First 1
+    if (-not $release) { throw 'No stable 7-Zip major 26 release was found.' }
+    $version = ([string]$release.tag_name).TrimStart('v')
+    if ($version -notmatch '^\d+\.\d+$') { throw 'Could not determine latest 7-Zip version.' }
+    $compact = $version -replace '\.', ''
     foreach ($arch in @('x86', 'x64')) {
-        $href = if ($arch -eq 'x64') {
-            @($hrefs | Where-Object { $_ -match "7z$versionCompact-x64\.exe$" } | Select-Object -First 1)
+        $suffix = if ($arch -eq 'x64') { '-x64' } else { '' }
+        $name = "7z$compact$suffix.exe"
+        try {
+            $assets = @($release.assets | Where-Object name -CEQ $name)
+            if ($assets.Count -ne 1) { throw 'Expected one Windows EXE in the release.' }
+            $url = Get-GitHubReleaseAssetUri $assets[0] 'ip7z/7zip' $release.tag_name $name
+            $digest = Get-PropertyValue $assets[0] 'digest'
+            if ($digest -notmatch '^sha256:([a-fA-F0-9]{64})\z') { throw 'No published SHA256 is available for this release asset.' }
+            New-ResolvedPackage -Name '7-Zip' -Version $version -Arch $arch -Url $url -Category Application -InstallerType exe -InstallArgs '/S' -FileName "7zip-$version-$arch.exe" -ExpectedSha256 $Matches[1] -HashOrigin vendor -Source $source
+        } catch {
+            New-ResolvedPackage -Name '7-Zip' -Version $version -Arch $arch -Source $source -Disabled -Warning $_.Exception.GetBaseException().Message
         }
-        else {
-            @($hrefs | Where-Object { $_ -match "7z$versionCompact\.exe$" -and $_ -notmatch 'x64|arm64' } | Select-Object -First 1)
-        }
-
-        if (-not $href) {
-            if ($arch -eq 'x64') {
-                $href = "https://github.com/ip7z/7zip/releases/download/$version/7z$versionCompact-x64.exe"
-            }
-            else {
-                $href = "https://github.com/ip7z/7zip/releases/download/$version/7z$versionCompact.exe"
-            }
-        }
-        elseif ($href -notmatch '^https?://') {
-            $href = 'https://www.7-zip.org/' + $href.TrimStart('/')
-        }
-
-        $fileName = if ($arch -eq 'x64') { "7zip-$version-x64.exe" } else { "7zip-$version-x86.exe" }
-        # 7-zip.org publishes no checksums file for its own releases -
-        # computed directly from this exact URL instead.
-        $sha = Get-Sha256FromDownload -Uri $href -Destination (Get-InstallerCachePath -Name '7-Zip' -Version $version -Url $href -FileName $fileName -Source '7-Zip download page')
-        $warning = if ($sha) { 'SHA256 computed from a direct download of this exact URL at resolve time (this release has no published checksums file).' } else { '' }
-        $packages += New-Package -Name '7-Zip' -Version $version -Arch $arch -Url $href -Category Application -InstallerType exe -InstallArgs '/S' -FileName $fileName -Source '7-Zip download page' -ExpectedSha256 $sha -Warning $warning
     }
-
-    return $packages
 }
 
 function Resolve-Pdf24Packages {
-    $packages = @()
-    $page = 'https://creator.pdf24.org/listVersions.php'
-    $html = Invoke-WebText -Uri $page
-    $versionMatch = [regex]::Match($html, 'pdf24-creator-(?<version>[0-9.]+)-x64\.msi', 'IgnoreCase')
-
-    if (-not $versionMatch.Success) {
-        throw 'Could not determine latest PDF24 Creator version.'
+    $source = 'PDF24 versions page'
+    $html = Invoke-SoftwareRequest -Uri 'https://creator.pdf24.org/listVersions.php' -AllowedHosts 'creator.pdf24.org'
+    $rows = foreach ($match in [regex]::Matches($html, '(?is)<tr\b[^>]*>(.*?)</tr\s*>')) {
+        $row = $match.Groups[1].Value
+        $file = [regex]::Match($row, 'pdf24-creator-(?<version>\d+\.\d+(?:\.\d+)?)-(?<arch>x86|x64)\.msi', 'IgnoreCase')
+        if (-not $file.Success -or $file.Groups['version'].Value -notmatch '^11\.') { continue }
+        $hashes = @([regex]::Matches($row, '(?i)(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])') | ForEach-Object { $_.Value.ToLowerInvariant() } | Select-Object -Unique)
+        $hash = if ($hashes.Count -eq 1) { $hashes[0] } else { '' }
+        [pscustomobject]@{ Version = $file.Groups['version'].Value; Arch = $file.Groups['arch'].Value; File = $file.Value; Hash = $hash }
     }
+    $latest = $rows | Where-Object Arch -eq 'x64' | Sort-Object { [version]$_.Version } -Descending | Select-Object -First 1
+    if (-not $latest) { throw 'Could not determine the latest PDF24 MSI version.' }
 
-    $version = $versionMatch.Groups['version'].Value
     foreach ($arch in @('x86', 'x64')) {
-        $fileName = "pdf24-creator-$version-$arch.msi"
-        $url = "https://download.pdf24.org/$fileName"
-        $shaMatch = [regex]::Match($html, [regex]::Escape($fileName) + '.*?([A-Fa-f0-9]{64})', 'IgnoreCase, Singleline')
-        $warning = ''
-        if ($shaMatch.Success) {
-            $sha = $shaMatch.Groups[1].Value.ToLowerInvariant()
+        $matching = @($rows | Where-Object { $_.Version -eq $latest.Version -and $_.Arch -eq $arch })
+        if ($matching.Count -ne 1 -or -not $matching[0].Hash) {
+            New-ResolvedPackage -Name 'PDF24 Creator' -Version $latest.Version -Arch $arch -Source $source -Disabled -Warning 'No unambiguous checksum was found in the matching MSI row.'
+            continue
         }
-        else {
-            # The versions page's own published checksum didn't match this
-            # release (page format may have changed) - fall back to
-            # hashing the download ourselves rather than silently shipping
-            # an unverifiable package.
-            Write-Log -Level WARN -Message "Could not find a published checksum for $fileName on the PDF24 versions page; falling back to a direct download hash."
-            $sha = Get-Sha256FromDownload -Uri $url -Destination (Get-InstallerCachePath -Name 'PDF24 Creator' -Version $version -Url $url -FileName $fileName -Source 'PDF24 versions page')
-            $warning = if ($sha) { 'SHA256 computed from a direct download of this exact URL at resolve time (the versions page checksum could not be matched for this release).' } else { '' }
-        }
-        $packages += New-Package -Name 'PDF24 Creator' -Version $version -Arch $arch -Url $url -Category Application -InstallerType msi -FileName $fileName -ExpectedSha256 $sha -Source 'PDF24 versions page' -Warning $warning
+        $row = $matching[0]
+        New-ResolvedPackage -Name 'PDF24 Creator' -Version $row.Version -Arch $arch -Url "https://download.pdf24.org/$($row.File)" -Category Application -InstallerType msi -FileName $row.File -ExpectedSha256 $row.Hash -HashOrigin vendor -Source $source
     }
+}
 
-    return $packages
+function Get-PowerShellLtsChannels {
+    param([DateTimeOffset]$Now = [DateTimeOffset]::UtcNow)
+
+    $source = 'https://learn.microsoft.com/en-us/lifecycle/products/powershell'
+    $doc = Invoke-SoftwareRequest -Uri $source -AllowedHosts 'learn.microsoft.com'
+    $rows = [regex]::Matches($doc, '(?is)<tr\b[^>]*>(.*?)</tr\s*>')
+    $seen = @{}
+    foreach ($row in $rows) {
+        $cells = [regex]::Matches($row.Groups[1].Value, '(?is)<td\b[^>]*>(.*?)</td\s*>')
+        if (-not $cells.Count) { continue }
+        $label = [Net.WebUtility]::HtmlDecode(($cells[0].Groups[1].Value -replace '<[^>]*>', '')).Trim()
+        if ($label -notmatch '^PowerShell\s+(7\.\d+)\s+\(LTS\)\z') { continue }
+        $channel = $Matches[1]
+        if ($seen.ContainsKey($channel)) { throw "Microsoft Learn lists PowerShell $channel LTS more than once." }
+        if ($cells.Count -ne 3) { throw "Microsoft Learn returned incomplete dates for PowerShell $channel LTS." }
+        $dates = @(foreach ($cell in @($cells[1], $cells[2])) {
+            $time = [regex]::Matches($cell.Groups[1].Value, '(?i)<local-time\b[^>]*\bdatetime\s*=\s*"([^"]+)"')
+            $parsed = [DateTimeOffset]::MinValue
+            if ($time.Count -ne 1 -or -not [DateTimeOffset]::TryParse(
+                [Net.WebUtility]::HtmlDecode($time[0].Groups[1].Value), [Globalization.CultureInfo]::InvariantCulture,
+                [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$parsed)) {
+                throw "Microsoft Learn returned an invalid date for PowerShell $channel LTS."
+            }
+            $parsed
+        })
+        if ($dates[0] -gt $dates[1]) { throw "Microsoft Learn returned reversed dates for PowerShell $channel LTS." }
+        $seen[$channel] = $true
+        [pscustomobject]@{ Channel = $channel; Supported = $dates[0] -le $Now -and $dates[1] -ge $Now; Retired = $dates[1] -lt $Now }
+    }
+    if (-not $seen.Count) { throw 'Microsoft Learn returned no PowerShell major 7 LTS releases.' }
+}
+
+function Get-PublishedGitHubReleases {
+    param([string]$Source, [ValidateRange(1, 32)][int]$MaxPages = 32)
+
+    $seen = @{}
+    $seenPages = @{}
+    $uri = '{0}?per_page=100&page=1' -f $Source
+    $size = 0L
+    for ($page = 1; $uri; $page++) {
+        if ($page -gt $MaxPages -or $seenPages.ContainsKey($uri)) { throw 'GitHub release pagination exceeded the page limit or repeated an address.' }
+        $seenPages[$uri] = $true
+        $response = Invoke-Json $uri -AllowedHosts 'api.github.com' -ExpectArray -IncludeHeaders -MaxBytes 16MB
+        $size += $response.ByteCount
+        if ($size -gt 128MB) { throw 'GitHub release pagination exceeded the 128 MiB response limit.' }
+        $releases = $response.Items
+        foreach ($release in $releases) {
+            $tag = Get-PropertyValue $release 'tag_name'
+            $draft = Get-PropertyValue $release 'draft'
+            $prerelease = Get-PropertyValue $release 'prerelease'
+            if ($tag -isnot [string] -or -not $tag.Trim() -or $seen.ContainsKey($tag) -or
+                $draft -isnot [bool] -or $prerelease -isnot [bool]) {
+                throw 'Invalid or repeated record while paging through GitHub releases.'
+            }
+            $seen[$tag] = $true
+            if (-not $draft -and -not $prerelease) {
+                $assets = $release.PSObject.Properties['assets']
+                if (-not $assets -or $assets.Value -isnot [array]) { throw "GitHub release $tag has incomplete asset metadata." }
+                $release
+            }
+        }
+        $uri = $null
+        foreach ($link in $response.Link) {
+            if (-not $link) { continue }
+            foreach ($value in ($link -split ',\s*(?=<)')) {
+                if ($value -notmatch '^\s*<([^>]+)>\s*;\s*rel="([a-z]+)"\s*\z') { throw 'GitHub returned an invalid release pagination header.' }
+                if ($Matches[2] -ne 'next') { continue }
+                if ($uri -or -not $releases.Count) { throw 'GitHub returned contradictory next-page information for releases.' }
+                $next = Get-SoftwareHttpsUri $Matches[1]
+                Confirm-SoftwareOrigin $next 'api.github.com'
+                if ($next.Fragment -or ($next.AbsolutePath -cne ([uri]$Source).AbsolutePath -and
+                    $next.AbsolutePath -cnotmatch '^/repositories/\d+/releases\z')) { throw 'GitHub release pagination leaves the releases endpoint.' }
+                $uri = $next.AbsoluteUri
+            }
+        }
+    }
 }
 
 function Resolve-PowerShellPackages {
-    $packages = @()
-    $apiUrl = 'https://api.github.com/repos/PowerShell/PowerShell/releases/latest'
-    $release = Invoke-Json -Uri $apiUrl
-    $version = ([string]$release.tag_name).TrimStart('v')
+    $source = 'https://api.github.com/repos/PowerShell/PowerShell/releases'
+    $script:RetiredPowerShellChannels = @()
+    $channels = @(Get-PowerShellLtsChannels)
+    $script:RetiredPowerShellChannels = @($channels | Where-Object Retired | ForEach-Object Channel)
+    $activeChannels = @($channels | Where-Object Supported | ForEach-Object Channel)
+    if (-not $activeChannels.Count) { throw 'Microsoft lists no supported PowerShell major 7 LTS channel.' }
+    $releases = @(Get-PublishedGitHubReleases $source | Where-Object {
+        $_.tag_name -cmatch '^v(7\.\d+)\.\d+\z' -and $Matches[1] -in $activeChannels
+    } | Sort-Object { [version]$_.tag_name.Substring(1) } -Descending)
+    if (-not $releases.Count) { throw 'No stable release in a supported PowerShell major 7 LTS channel was found.' }
 
-    if ([string]::IsNullOrWhiteSpace($version) -or $version -notmatch '^7\.') {
-        $message = "Latest stable PowerShell release is not a PowerShell 7 release: $($release.tag_name)"
-        Write-Log -Level WARN -Message $message
-        $packages += New-WarningPackage -Name 'PowerShell' -Version $version -Arch '' -Category Application -Warning $message -Source $apiUrl -Company 'Microsoft'
-        return $packages
-    }
-
-    # PowerShell/PowerShell publishes an official hashes.sha256 asset
-    # alongside every release - fetched once per resolve, reused for both
-    # architectures below, instead of downloading each MSI just to hash it.
-    $hashesAsset = @($release.assets | Where-Object { $_.name -eq 'hashes.sha256' } | Select-Object -First 1)
-    $hashesText = $null
-    if ($hashesAsset) {
-        try {
-            $hashesText = Get-GitHubReleaseHashesSha256 -Uri $hashesAsset.browser_download_url
-        }
-        catch {
-            Write-Log -Level WARN -Message "Could not fetch PowerShell hashes.sha256: $($_.Exception.Message)"
-        }
-    }
-
+    $releaseHashes = @{}
     foreach ($arch in @('x86', 'x64')) {
-        $asset = @($release.assets | Where-Object {
-            $_.name -match "^PowerShell-[^-]+-win-$arch\.msi$" -and $_.browser_download_url
-        } | Select-Object -First 1)
-
-        if (-not $asset) {
-            $message = "No PowerShell $version Windows MSI asset found for $arch."
-            Write-Log -Level WARN -Message $message
-            $packages += New-WarningPackage -Name 'PowerShell' -Version $version -Arch $arch -Category Application -Warning $message -Source $apiUrl -Company 'Microsoft'
+        $release = $releases | Where-Object {
+            $_.assets | Where-Object name -CEQ ('PowerShell-{0}-win-{1}.msi' -f $_.tag_name.Substring(1), $arch)
+        } | Select-Object -First 1
+        if (-not $release) {
+            New-ResolvedPackage -Name 'PowerShell' -Arch $arch -Source $source -Disabled -Warning 'No Windows MSI in a supported PowerShell major 7 LTS release was published.'
             continue
         }
-
-        $sha = ''
-        $warning = ''
-        if ($hashesText) {
-            $lineMatch = [regex]::Match($hashesText, '(?m)^([0-9a-fA-F]{64})\s+\*?' + [regex]::Escape($asset.name) + '\s*$')
-            if ($lineMatch.Success) {
-                $sha = $lineMatch.Groups[1].Value.ToLowerInvariant()
-                $warning = 'SHA256 from the official hashes.sha256 file published alongside this GitHub release.'
+        $version = $release.tag_name.Substring(1)
+        $fileName = "PowerShell-$version-win-$arch.msi"
+        try {
+            $assets = @($release.assets | Where-Object name -CEQ $fileName)
+            if ($assets.Count -ne 1) { throw "Expected one Windows $arch MSI in the PowerShell $version LTS release." }
+            $url = Get-GitHubReleaseAssetUri $assets[0] 'PowerShell/PowerShell' $release.tag_name $fileName
+            $digest = Get-PropertyValue $assets[0] 'digest'
+            if ($digest -match '^sha256:([a-fA-F0-9]{64})\z') {
+                New-ResolvedPackage -Name 'PowerShell' -Version $version -Arch $arch -Url $url -Category Application -InstallerType msi -FileName $fileName -ExpectedSha256 $Matches[1] -HashOrigin vendor -Source $source
+                continue
             }
-        }
-        if (-not $sha) {
-            Write-Log -Level WARN -Message "Could not find $($asset.name) in PowerShell's hashes.sha256; falling back to a direct download+hash."
-            $sha = Get-Sha256FromDownload -Uri $asset.browser_download_url -Destination (Get-InstallerCachePath -Name 'PowerShell' -Version $version -Url $asset.browser_download_url -FileName $asset.name -Source $apiUrl -Company 'Microsoft')
-            if ($sha) {
-                $warning = 'SHA256 computed from a direct download of this exact URL at resolve time (could not locate this file in the release''s own hashes.sha256).'
+            if (-not $releaseHashes.ContainsKey($version)) {
+                $releaseHashes[$version] = ''
+                $hashAssets = @($release.assets | Where-Object name -CEQ 'hashes.sha256')
+                if ($hashAssets.Count -eq 1) {
+                    try {
+                        $hashUrl = Get-GitHubReleaseAssetUri $hashAssets[0] 'PowerShell/PowerShell' $release.tag_name 'hashes.sha256'
+                        $bytes = Invoke-SoftwareRequest -Uri $hashUrl -Binary -AllowedHosts @(Get-SoftwareVendorHosts 'PowerShell')
+                        $encoding = if ($bytes.Length -ge 2 -and $bytes[0] -eq 0xff -and $bytes[1] -eq 0xfe) { [Text.Encoding]::Unicode } else { [Text.Encoding]::UTF8 }
+                        $releaseHashes[$version] = $encoding.GetString($bytes).TrimStart([char]0xfeff)
+                    } catch { Write-ResolveLog WARN 'PowerShell checksum asset could not be read. Fallback requires the expected Authenticode publisher.' }
+                }
             }
+            $matchesForFile = [regex]::Matches($releaseHashes[$version], '(?m)^([a-fA-F0-9]{64})[ \t]+\*?' + [regex]::Escape($fileName) + '[ \t]*\r?$')
+            if ($matchesForFile.Count -eq 1) {
+                New-ResolvedPackage -Name 'PowerShell' -Version $version -Arch $arch -Url $url -Category Application -InstallerType msi -FileName $fileName -ExpectedSha256 $matchesForFile[0].Groups[1].Value -HashOrigin vendor -Source $source
+            } else {
+                New-ResolvedDownload -Name 'PowerShell' -Version $version -Arch $arch -Urls $url -Category Application -InstallerType msi -FileName $fileName -Source $source
+            }
+        } catch {
+            New-ResolvedPackage -Name 'PowerShell' -Version $version -Arch $arch -Source $source -Disabled -Warning $_.Exception.GetBaseException().Message
         }
-
-        $packages += New-Package -Name 'PowerShell' -Version $version -Arch $arch -Url $asset.browser_download_url -Category Application -InstallerType msi -FileName $asset.name -Source $apiUrl -Company 'Microsoft' -ExpectedSha256 $sha -Warning $warning
     }
-
-    return $packages
 }
 
 function Resolve-AdobeReaderPackages {
-    $packages = @()
-    $indexUrl = 'https://www.adobe.com/devnet-docs/acrobatetk/tools/ReleaseNotesDC/index.html'
-
-    try {
-        $html = Invoke-WebText -Uri $indexUrl -TimeoutSec 20
-    }
-    catch {
-        $message = "Could not fetch Adobe Reader release notes: $($_.Exception.Message)"
-        Write-Log -Level WARN -Message $message
-        $packages += New-WarningPackage -Name 'Adobe Acrobat Reader' -Version '' -Arch '' -Category Application -Warning $message -Source $indexUrl
-        return $packages
-    }
-
-    $versionMatch = [regex]::Match($html, '([0-9]{2}\.[0-9]{3}\.[0-9]{5})\s+(?:Planned|Optional|Out of cycle)', 'IgnoreCase')
-    if (-not $versionMatch.Success) {
-        $message = 'Could not determine latest Adobe Reader Continuous Track version.'
-        Write-Log -Level WARN -Message $message
-        $packages += New-WarningPackage -Name 'Adobe Acrobat Reader' -Version '' -Arch '' -Category Application -Warning $message -Source $indexUrl
-        return $packages
-    }
-
-    $version = $versionMatch.Groups[1].Value
-    $compact = $version -replace '\.', ''
-    $hostCandidates = @('https://ardownload2.adobe.com', 'https://ardownload3.adobe.com')
-    $fileNames = @{
-        x86 = "AcroRdrDC${compact}_MUI.exe"
-        x64 = "AcroRdrDCx64${compact}_MUI.exe"
-    }
-
     foreach ($arch in @('x86', 'x64')) {
-        $selectedUrl = ''
-        foreach ($hostName in $hostCandidates) {
-            $candidate = "$hostName/pub/adobe/reader/win/AcrobatDC/$compact/$($fileNames[$arch])"
-            if (Test-Url -Url $candidate) {
-                $selectedUrl = $candidate
-                break
-            }
-        }
-
-        if (-not $selectedUrl) {
-            $message = "No verified Adobe Reader full installer URL found for $version $arch. MSP updates are not used as clean installs."
-            Write-Log -Level WARN -Message $message
-            $packages += New-WarningPackage -Name 'Adobe Acrobat Reader' -Version $version -Arch $arch -Category Application -Warning $message -Source $indexUrl
-            continue
-        }
-
-        # Adobe publishes no checksum file for these installers - computed
-        # directly from the exact URL instead, same as 7-Zip/PowerShell
-        # fallback/OpenVPN/OpenConnect GUI/WireGuard below.
-        $sha = Get-Sha256FromDownload -Uri $selectedUrl -Destination (Get-InstallerCachePath -Name 'Adobe Acrobat Reader' -Version $version -Url $selectedUrl -FileName $fileNames[$arch] -Source 'Adobe release notes')
-        $warning = if ($sha) { 'SHA256 computed from a direct download of this exact URL at resolve time (Adobe does not publish an official checksum for this file).' } else { '' }
-        $packages += New-Package -Name 'Adobe Acrobat Reader' -Version $version -Arch $arch -Url $selectedUrl -Category Application -InstallerType exe -InstallArgs '/sAll /rs /rps /msi EULA_ACCEPT=YES' -FileName $fileNames[$arch] -Source 'Adobe release notes' -ExpectedSha256 $sha -Warning $warning
+        New-ResolvedPackage -Name 'Adobe Acrobat Reader' -Arch $arch -Source 'Adobe release notes' -Disabled `
+            -Warning 'A full installer is not verified. Adobe Continuous Track notes list patches for an existing installation.'
     }
-
-    return $packages
 }
 
 function Resolve-OpenVpnConnectPackages {
-    # OpenVPN publishes no checksums file for these "latest" aliases -
-    # computed directly from each exact URL instead, fresh on every
-    # resolve (this redirect target changes over time, so a hardcoded
-    # value here would silently go stale).
-    #
-    # Known gap (confirmed 2026-09-12): openvpn.net's TLS endpoint fails
-    # the handshake specifically from PowerShell's HTTP client on this
-    # machine ("The SSL connection could not be established") even with
-    # TLS 1.2 forced, while curl against the identical URL succeeds fine -
-    # a client/server TLS-stack incompatibility, not a bug in this
-    # resolver. Get-Sha256FromDownload already degrades gracefully (empty
-    # hash + a logged WARN, package still produced) when this happens; on
-    # an affected machine, install.ps1 will need -AllowUnverifiedChecksum
-    # for this specific package until that incompatibility is resolved
-    # upstream (either side).
-    $rollingWarning = 'SHA256 computed from a direct download of this exact URL at resolve time (OpenVPN does not publish an official checksum for this file).'
-    $x86Url = 'https://openvpn.net/downloads/openvpn-connect-v3-windows-x86.msi'
-    $x64Url = 'https://openvpn.net/downloads/openvpn-connect-v3-windows.msi'
-    $shaX86 = Get-Sha256FromDownload -Uri $x86Url -Destination (Get-InstallerCachePath -Name 'OpenVPN Connect' -Version 'latest' -Url $x86Url -FileName 'openvpn-connect-v3-windows-x86.msi' -Source 'OpenVPN downloads')
-    $shaX64 = Get-Sha256FromDownload -Uri $x64Url -Destination (Get-InstallerCachePath -Name 'OpenVPN Connect' -Version 'latest' -Url $x64Url -FileName 'openvpn-connect-v3-windows-x64.msi' -Source 'OpenVPN downloads')
-    return @(
-        (New-Package -Name 'OpenVPN Connect' -Version 'latest' -Arch x86 -Url $x86Url -Category Application -InstallerType msi -FileName 'openvpn-connect-v3-windows-x86.msi' -Source 'OpenVPN downloads' -ExpectedSha256 $shaX86 -Warning $(if ($shaX86) { $rollingWarning } else { '' })),
-        (New-Package -Name 'OpenVPN Connect' -Version 'latest' -Arch x64 -Url $x64Url -Category Application -InstallerType msi -FileName 'openvpn-connect-v3-windows-x64.msi' -Source 'OpenVPN downloads' -ExpectedSha256 $shaX64 -Warning $(if ($shaX64) { $rollingWarning } else { '' }))
-    )
+    $source = 'https://openvpn.net/connect-docs/windows-release-notes/'
+    $html = Invoke-SoftwareRequest -Uri $source -AllowedHosts @('openvpn.net', 'www.openvpn.net')
+    $rows = @(foreach ($match in [regex]::Matches($html, '(?is)<tr\b[^>]*>(.*?)</tr\s*>')) {
+        $text = [Net.WebUtility]::HtmlDecode(($match.Groups[1].Value -replace '<[^>]*>', ' ')).Trim()
+        if ($text -cmatch '^(x64|x32|x86)\s*:\s*(openvpn-connect-(3\.\d+\.\d+\.\d+)_signed(_x86)?\.msi)\s+([a-fA-F0-9]{64})\z') {
+            $arch = if ($Matches[1] -eq 'x64') { 'x64' } else { 'x86' }
+            if (($arch -eq 'x86') -ne [bool]$Matches[4]) { continue }
+            [pscustomobject]@{ Arch = $arch; File = $Matches[2]; Version = [version]$Matches[3]; Hash = $Matches[5] }
+        }
+    })
+    $latest = $rows | Sort-Object Version -Descending | Select-Object -First 1
+    if (-not $latest) { throw 'No versioned OpenVPN Connect Windows MSI with a published SHA256 was found.' }
+    foreach ($arch in @('x86', 'x64')) {
+        $matching = @($rows | Where-Object { $_.Version -eq $latest.Version -and $_.Arch -eq $arch })
+        if ($matching.Count -ne 1) {
+            New-ResolvedPackage -Name 'OpenVPN Connect' -Version $latest.Version.ToString() -Arch $arch -Source $source -Disabled -Warning 'No unambiguous SHA256 for the current version and architecture was found.'
+            continue
+        }
+        $row = $matching[0]
+        New-ResolvedPackage -Name 'OpenVPN Connect' -Version $row.Version.ToString() -Arch $arch -Url "https://packages.openvpn.net/connect/v3/$($row.File)" `
+            -Category Application -InstallerType msi -FileName $row.File -ExpectedSha256 $row.Hash -HashOrigin vendor -Source $source
+    }
 }
 
 function Resolve-OpenConnectGuiPackages {
-    $packages = @()
-    $page = 'https://gui.openconnect-vpn.net/download/'
-    $html = Invoke-WebText -Uri $page
-    $versionMatch = [regex]::Match($html, 'Version\s+([0-9.]+)', 'IgnoreCase')
-
-    if (-not $versionMatch.Success) {
-        throw 'Could not determine latest OpenConnect GUI version.'
-    }
-
+    $source = 'OpenConnect GUI download page'
+    $html = Invoke-SoftwareRequest -Uri 'https://gui.openconnect-vpn.net/download/' -AllowedHosts 'gui.openconnect-vpn.net'
+    $versionMatch = [regex]::Match($html, 'Version\s+(\d+(?:\.\d+)+)', 'IgnoreCase')
+    if (-not $versionMatch.Success) { throw 'Could not determine the OpenConnect GUI version.' }
     $version = $versionMatch.Groups[1].Value
-    $urlMatch = [regex]::Match($html, 'https://www\.infradead\.org/openconnect-gui/download/openconnect-gui-[^"''<>\s]+-win64\.exe', 'IgnoreCase')
-    $url = if ($urlMatch.Success) { $urlMatch.Value } else { "https://www.infradead.org/openconnect-gui/download/openconnect-gui-$version-win64.exe" }
+    $fileName = "openconnect-gui-$version-win64.exe"
+    New-ResolvedDownload -Name 'OpenConnect GUI' -Version $version -Arch x64 -Urls "https://www.infradead.org/openconnect-gui/download/$fileName" -Category Application -InstallerType exe -InstallArgs '/S' -FileName $fileName -Source $source
+    New-ResolvedPackage -Name 'OpenConnect GUI' -Version $version -Arch x86 -Source $source -Disabled -Warning 'No Windows x86 installer is published.'
+}
 
-    # OpenConnect GUI's download page publishes no checksums - computed
-    # directly from this exact URL instead.
-    $sha = Get-Sha256FromDownload -Uri $url -Destination (Get-InstallerCachePath -Name 'OpenConnect GUI' -Version $version -Url $url -FileName "openconnect-gui-$version-win64.exe" -Source 'OpenConnect GUI download page')
-    $warning = if ($sha) { 'SHA256 computed from a direct download of this exact URL at resolve time (OpenConnect does not publish an official checksum for this file).' } else { '' }
-    $packages += New-Package -Name 'OpenConnect GUI' -Version $version -Arch x64 -Url $url -Category Application -InstallerType exe -InstallArgs '/S' -FileName "openconnect-gui-$version-win64.exe" -Source 'OpenConnect GUI download page' -ExpectedSha256 $sha -Warning $warning
+function Confirm-WireGuardMsi {
+    param([string]$Path, [object]$Package)
 
-    $message = 'OpenConnect GUI currently publishes a win64 installer only; x86 is skipped.'
-    Write-Log -Level WARN -Message $message
-    $packages += New-WarningPackage -Name 'OpenConnect GUI' -Version $version -Arch x86 -Category Application -Warning $message -Source $page
-
-    return $packages
+    $installer = $database = $view = $summary = $null
+    $properties = @{}
+    $invoke = [Reflection.BindingFlags]::InvokeMethod
+    $get = [Reflection.BindingFlags]::GetProperty
+    try {
+        $installer = New-Object -ComObject WindowsInstaller.Installer
+        $database = $installer.GetType().InvokeMember('OpenDatabase', $invoke, $null, $installer, @($Path, 0))
+        $view = $database.GetType().InvokeMember('OpenView', $invoke, $null, $database, @('SELECT `Property`, `Value` FROM `Property`'))
+        $null = $view.GetType().InvokeMember('Execute', $invoke, $null, $view, $null)
+        while (($record = $view.GetType().InvokeMember('Fetch', $invoke, $null, $view, $null))) {
+            try {
+                $key = $record.GetType().InvokeMember('StringData', $get, $null, $record, @(1))
+                $properties[$key] = $record.GetType().InvokeMember('StringData', $get, $null, $record, @(2))
+            } finally { $null = [Runtime.InteropServices.Marshal]::FinalReleaseComObject($record) }
+        }
+        $summary = $database.GetType().InvokeMember('SummaryInformation', $get, $null, $database, @(0))
+        $template = $summary.GetType().InvokeMember('Property', $get, $null, $summary, @(7)) -split ';', 2
+        $platform = if ($Package.arch -eq 'x86') { 'Intel' } else { 'x64' }
+        $expectedVersion = [version]$Package.version
+        if ($expectedVersion.Build -lt 0) { $expectedVersion = [version]($expectedVersion.ToString() + '.0') }
+        if ($properties['ProductName'] -cne 'WireGuard' -or $properties['Manufacturer'] -cne 'WireGuard LLC' -or
+            $properties['ProductVersion'] -notmatch '^1\.\d+\.\d+\z' -or
+            [version]$properties['ProductVersion'] -ne $expectedVersion -or $template[0] -ne $platform) {
+            throw 'The WireGuard MSI identity, version or platform does not match the release asset.'
+        }
+    } finally {
+        foreach ($object in @($summary, $view, $database, $installer)) {
+            if ($null -ne $object) { $null = [Runtime.InteropServices.Marshal]::FinalReleaseComObject($object) }
+        }
+    }
 }
 
 function Resolve-WireGuardPackages {
-    # WireGuard publishes no separate checksums file for these installers -
-    # computed directly from each exact URL instead.
-    $rollingWarning = 'SHA256 computed from a direct download of this exact URL at resolve time (WireGuard does not publish a separate checksum for this file).'
-    $x86Url = 'https://download.wireguard.com/windows-client/wireguard-x86-1.1.msi'
-    $x64Url = 'https://download.wireguard.com/windows-client/wireguard-amd64-1.1.msi'
-    $shaX86 = Get-Sha256FromDownload -Uri $x86Url -Destination (Get-InstallerCachePath -Name 'WireGuard' -Version '1.1 MSI' -Url $x86Url -FileName 'wireguard-x86-1.1.msi' -Source 'WireGuard downloads')
-    $shaX64 = Get-Sha256FromDownload -Uri $x64Url -Destination (Get-InstallerCachePath -Name 'WireGuard' -Version '1.1 MSI' -Url $x64Url -FileName 'wireguard-amd64-1.1.msi' -Source 'WireGuard downloads')
-    return @(
-        (New-Package -Name 'WireGuard' -Version '1.1 MSI' -Arch x86 -Url $x86Url -Category Application -InstallerType msi -FileName 'wireguard-x86-1.1.msi' -Source 'WireGuard downloads' -ExpectedSha256 $shaX86 -Warning $(if ($shaX86) { $rollingWarning } else { '' })),
-        (New-Package -Name 'WireGuard' -Version '1.1 MSI' -Arch x64 -Url $x64Url -Category Application -InstallerType msi -FileName 'wireguard-amd64-1.1.msi' -Source 'WireGuard downloads' -ExpectedSha256 $shaX64 -Warning $(if ($shaX64) { $rollingWarning } else { '' }))
-    )
+    $source = 'https://download.wireguard.com/windows-client/'
+    $html = Invoke-SoftwareRequest -Uri $source -AllowedHosts 'download.wireguard.com'
+    $assets = @(foreach ($match in [regex]::Matches($html, '(?i)\bhref\s*=\s*["'']([^"'']+)["'']')) {
+        $uri = [uri]::new([uri]$source, [Net.WebUtility]::HtmlDecode($match.Groups[1].Value))
+        if ($uri.AbsoluteUri -cmatch '^https://download\.wireguard\.com/windows-client/(wireguard-(x86|amd64)-(1\.\d+(?:\.\d+)?)\.msi)\z') {
+            [pscustomobject]@{ Uri = $uri.AbsoluteUri; File = $Matches[1]; Platform = $Matches[2]; Version = [version]$Matches[3] }
+        }
+    })
+    if (-not $assets.Count) { throw 'No versioned WireGuard MSI in major 1 was found on the official download page.' }
+    foreach ($arch in @('x86', 'x64')) {
+        $platform = if ($arch -eq 'x86') { 'x86' } else { 'amd64' }
+        $asset = $assets | Where-Object Platform -CEQ $platform | Sort-Object Version -Descending | Select-Object -First 1
+        if (-not $asset) {
+            New-ResolvedPackage -Name 'WireGuard' -Arch $arch -Source $source -Disabled -Warning 'No WireGuard major 1 MSI for this architecture was published.'
+            continue
+        }
+        New-ResolvedDownload -Name 'WireGuard' -Version $asset.Version.ToString() -Arch $arch -Urls $asset.Uri `
+            -Category Application -InstallerType msi -FileName $asset.File -Source $source
+    }
 }
 
 function Resolve-AllPackages {
-    $all = @()
-    $resolvers = @(
-        'Resolve-VcRedistPackages',
-        'Resolve-DotNetPackages',
-        'Resolve-TemurinPackages',
-        'Resolve-SevenZipPackages',
-        'Resolve-Pdf24Packages',
-        'Resolve-PowerShellPackages',
-        'Resolve-AdobeReaderPackages',
-        'Resolve-OpenVpnConnectPackages',
-        'Resolve-OpenConnectGuiPackages',
-        'Resolve-WireGuardPackages'
-    )
-
-    foreach ($resolver in $resolvers) {
+    $resolvers = [ordered]@{
+        'Resolve-VcRedistPackages' = 'Microsoft Visual C++ Redistributable'
+        'Resolve-DotNetPackages' = '.NET'
+        'Resolve-TemurinPackages' = 'Eclipse Temurin'
+        'Resolve-SevenZipPackages' = '7-Zip'
+        'Resolve-Pdf24Packages' = 'PDF24 Creator'
+        'Resolve-PowerShellPackages' = 'PowerShell'
+        'Resolve-AdobeReaderPackages' = 'Adobe Acrobat Reader'
+        'Resolve-OpenVpnConnectPackages' = 'OpenVPN Connect'
+        'Resolve-OpenConnectGuiPackages' = 'OpenConnect GUI'
+        'Resolve-WireGuardPackages' = 'WireGuard'
+    }
+    foreach ($resolver in $resolvers.Keys) {
         try {
-            Write-Log -Level INFO -Message "Resolving packages with $resolver"
-            $resolved = @(& $resolver)
-            $all += $resolved
-        }
-        catch {
-            $message = "$resolver failed: $($_.Exception.Message)"
-            Write-Log -Level ERROR -Message $message
-            $all += New-WarningPackage -Name $resolver -Version '' -Arch '' -Category Runtime -Warning $message -Source $resolver
+            Write-ResolveLog INFO "Resolving $($resolvers[$resolver])."
+            & $resolver | ForEach-Object {
+                $row = $_
+                try {
+                    Confirm-SoftwareManifest @($row)
+                    if ($row.install) { $null = Get-SoftwareCachePath $DownloadRoot $row }
+                    $row
+                } catch {
+                    if ($resolver -eq 'Resolve-DotNetPackages') { throw }
+                    New-ResolvedPackage -Name $row.name -Version $row.version -Arch $row.arch -Source $row.source -Disabled `
+                        -Warning "Invalid installer metadata: $($_.Exception.GetBaseException().Message)"
+                }
+            }
+        } catch {
+            $message = $_.Exception.GetBaseException().Message
+            Write-ResolveLog WARN "$($resolvers[$resolver]): $message"
+            if ($resolver -eq 'Resolve-DotNetPackages') { $script:RequiredResolverErrors.Add($message) }
+            New-ResolvedPackage -Name $resolvers[$resolver] -Version '' -Source $resolver -Disabled -Warning $message
         }
     }
-
-    return Apply-InstallPolicy -Packages $all
 }
 
-function ConvertTo-YamlScalar {
-    param([object]$Value)
+function Write-SoftwareManifest {
+    param([object[]]$Packages, [string]$Path)
 
-    if ($null -eq $Value) {
-        return '""'
+    Confirm-SoftwareManifest $Packages
+    $paths = @{}
+    foreach ($package in $Packages | Where-Object install) {
+        $cachePath = Get-SoftwareCachePath $DownloadRoot $package
+        if ($paths.ContainsKey($cachePath)) { throw "Cache path collision between '$($paths[$cachePath])' and '$($package.id)'." }
+        $paths[$cachePath] = $package.id
     }
+    if (-not $paths.Count) { throw 'No verified installable packages were resolved.' }
 
-    if ($Value -is [bool]) {
-        if ($Value) {
-            return 'true'
-        }
-        return 'false'
+    $metadata = [ordered]@{
+        schema_version = '2'
+        generated_at = ([DateTimeOffset]::UtcNow.ToString('o'))
+        os_arch = $script:NativeArch
+        include_both_app_architectures = [bool]$IncludeBothAppArchitectures
+        application_architecture_policy = if ($IncludeBothAppArchitectures) { 'both-app-architectures' } else { 'native-app-architecture-only' }
+        include_legacy = [bool]$IncludeLegacy
     }
-
-    $text = [string]$Value
-    $text = $text.Replace('\', '\\').Replace('"', '\"').Replace("`r", '\r').Replace("`n", '\n')
-    return '"' + $text + '"'
-}
-
-function Write-SoftwareYaml {
-    param(
-        [object[]]$Packages,
-        [string]$Path
-    )
-
-    $lines = New-Object System.Collections.Generic.List[string]
-    $lines.Add('# Generated by resolve.ps1. install.ps1 supports this YAML subset only.') | Out-Null
-    $lines.Add('metadata:') | Out-Null
-    $lines.Add('  generated_at: ' + (ConvertTo-YamlScalar -Value ([DateTimeOffset]::Now.ToString('o')))) | Out-Null
-    $lines.Add('  os_arch: ' + (ConvertTo-YamlScalar -Value $script:NativeArch)) | Out-Null
-    $lines.Add('  include_both_app_architectures: ' + (ConvertTo-YamlScalar -Value ([bool]$IncludeBothAppArchitectures))) | Out-Null
-    $policy = if ($IncludeBothAppArchitectures) { 'both-app-architectures' } else { 'native-app-architecture-only' }
-    $lines.Add('  application_architecture_policy: ' + (ConvertTo-YamlScalar -Value $policy)) | Out-Null
-    $lines.Add('packages:') | Out-Null
-
-    $fields = @('company', 'name', 'version', 'arch', 'installer_type', 'url', 'file_name', 'install_args', 'expected_sha256', 'source', 'install', 'warning')
+    $lines = [Collections.Generic.List[string]]::new()
+    $lines.Add('# Generated by resolve.ps1.')
+    $lines.Add('metadata:')
+    foreach ($name in $metadata.Keys) {
+        $lines.Add(('  {0}: {1}' -f $name, (ConvertTo-SoftwareYamlValue $metadata[$name])))
+    }
+    $lines.Add('packages:')
     foreach ($package in $Packages) {
-        $lines.Add('  - id: ' + (ConvertTo-YamlScalar -Value $package.id)) | Out-Null
-        foreach ($field in $fields) {
-            $lines.Add("    ${field}: " + (ConvertTo-YamlScalar -Value $package.$field)) | Out-Null
+        $lines.Add(('  - id: {0}' -f (ConvertTo-SoftwareYamlValue $package.id)))
+        foreach ($field in $script:SoftwarePackageFields | Where-Object { $_ -ne 'id' }) {
+            $lines.Add(('    {0}: {1}' -f $field, (ConvertTo-SoftwareYamlValue (Get-SoftwareField $package $field))))
         }
     }
 
-    $parent = Split-Path -Parent $Path
-    if ($parent) {
-        New-Item -ItemType Directory -Force -Path $parent | Out-Null
+    Confirm-SoftwareSafePath $Path
+    $parent = [IO.Path]::GetDirectoryName($Path)
+    $null = [IO.Directory]::CreateDirectory($parent)
+    $candidate = Join-Path $parent ('.{0}.{1}.partial' -f [IO.Path]::GetFileName($Path), [guid]::NewGuid().ToString('N'))
+    try {
+        $text = [string]::Join([string][char]10, $lines.ToArray()) + [char]10
+        [IO.File]::WriteAllText($candidate, $text, [Text.UTF8Encoding]::new($false))
+        $null = Read-SoftwareManifest $candidate
+        Move-SoftwareFileAtomic $candidate $Path
+    } finally {
+        if ([IO.File]::Exists($candidate)) { [IO.File]::Delete($candidate) }
     }
-
-    Set-Content -LiteralPath $Path -Value $lines -Encoding UTF8
 }
 
-function Write-Summary {
-    param([object[]]$Packages)
+function Publish-ResolvedSoftwareManifest {
+    param([object[]]$Packages, [string]$Path, [switch]$AllowPartial, [string[]]$AcceptReleaseReissue)
 
-    foreach ($package in $Packages) {
-        $status = if ($package.install) { 'Resolved' } else { 'Warning' }
-        $message = if ($package.warning) { $package.warning } else { $package.url }
-        Add-Result -Name $package.name -Arch $package.arch -Version $package.version -Status $status -Message $message -Url $package.url
+    if ($script:RequiredResolverErrors.Count) {
+        throw ('Required .NET metadata was not resolved. Existing manifest preserved. ' + ($script:RequiredResolverErrors -join ' '))
     }
-
-    Write-Host ''
-    Write-Host 'Summary' -ForegroundColor White
-    Write-Host '-------' -ForegroundColor White
-    $script:Results |
-        Sort-Object Name, Arch, Version, Status |
-        Format-Table -AutoSize Name, Arch, Version, Status, Message
-
-    Write-Host ''
-    Write-Host "Manifest: $OutputPath" -ForegroundColor Gray
-    Write-Host "Download root: $DownloadRoot" -ForegroundColor Gray
-    Write-Host "Log: $LogPath" -ForegroundColor Gray
+    $Path = (Get-SoftwareFullPath $Path).TrimEnd('.', ' ')
+    $lock = Open-SoftwarePathLock $Path -Option 'OutputPath'
+    try {
+        Confirm-SoftwareSafePath $Path
+        $existing = [IO.File]::Exists($Path)
+        $previous = @(if ($existing) { Read-SoftwareManifest $Path })
+        $stock = @(Get-StockSoftwareBaseline)
+        $problems = @(Get-ResolvedSoftwareContinuityProblems -Stock $stock -Previous $previous -Candidate $Packages -AcceptReleaseReissue $AcceptReleaseReissue)
+        $rejected = @($problems | Where-Object { -not $AllowPartial -or -not $_.OptionalOmission })
+        if ($rejected.Count) {
+            $prefix = if ($existing) { 'Existing manifest preserved.' } else { 'The new manifest does not satisfy the stock catalog.' }
+            throw ($prefix + ' ' + (($rejected.Message | Select-Object -Unique) -join ' '))
+        }
+        foreach ($problem in $problems) { Write-ResolveLog WARN ("Partial catalog: " + $problem.Message) }
+        Write-SoftwareManifest -Packages $Packages -Path $Path
+    } finally { $lock.Dispose() }
 }
 
-function Initialize-Script {
-    if (-not (Test-IsWindows)) {
-        throw 'This script is intended for Windows only.'
+function Get-StockSoftwareProfile {
+    # Keep expected slots independent of software.yaml, which is also the default output.
+    $runtimeNames = @('Microsoft Visual C++ Redistributable')
+    foreach ($channel in $script:RequiredDotNetChannels) {
+        $runtimeNames += @(".NET SDK $channel", ".NET Desktop Runtime $channel")
     }
-
-    Set-TlsDefaults
-
-    $logParent = Split-Path -Parent $LogPath
-    if ($logParent) {
-        New-Item -ItemType Directory -Force -Path $logParent | Out-Null
+    $verifiedApplications = @('7-Zip', 'PDF24 Creator', 'PowerShell', 'OpenVPN Connect', 'WireGuard')
+    foreach ($arch in @('x86', 'x64')) {
+        $names = $runtimeNames + $verifiedApplications + @(foreach ($major in $script:TemurinMajors) {
+            if ($arch -eq 'x64' -or $major -le 17) { "Eclipse Temurin JDK $major"; "Eclipse Temurin JRE $major" }
+        })
+        foreach ($name in $names) {
+            $version = if ($name -ceq 'Microsoft Visual C++ Redistributable') { 'v14 latest' } else { '' }
+            [pscustomobject]@{ id = (New-SoftwareId $name $version $arch); name = $name; version = $version; arch = $arch; install = $true }
+        }
     }
-
-    Write-Log -Level INFO -Message 'Starting resolve.ps1'
-    Write-Log -Level INFO -Message "Native OS architecture: $script:NativeArch"
-    Write-Log -Level INFO -Message "Include both app architectures: $([bool]$IncludeBothAppArchitectures)"
-    Write-Log -Level INFO -Message "Output path: $OutputPath"
-    Write-Log -Level INFO -Message "Download root: $DownloadRoot"
+    if ($IncludeLegacy) { Get-LegacyVcRedistPackages }
 }
 
+function Get-StockSoftwareBaseline {
+    $stock = @(if ([IO.File]::Exists($script:StockSoftwareManifest)) { Read-SoftwareManifest $script:StockSoftwareManifest })
+    $slots = @{}
+    foreach ($row in (@(Get-StockSoftwareProfile) + $stock)) {
+        $category = if ($row.name -in $script:SoftwareApplications) { 'Application' } else { 'Runtime' }
+        if (-not (Test-ResolverArchitecture $row.arch $category) -or
+            (Get-SoftwareHostExclusionReason $row.name $row.arch $script:NativeArch)) { continue }
+        if ($row.install -or ($row.url -and $row.warning -match '^Excluded by the Windows (?:x86|x64) architecture policy\.$') -or
+            ($IncludeLegacy -and (Get-SoftwareField $row 'hash_origin') -ceq 'catalog')) {
+            $row.install = $true
+            $slots[(Get-SoftwareReleaseSlot $row)] = $row
+        }
+    }
+    $slots.Values | Sort-Object -Property id
+}
+
+function Get-SoftwareReleaseSlot {
+    param([object]$Package)
+
+    if ($Package.name -ceq 'Microsoft Visual C++ Redistributable' -and
+        $Package.version -notmatch '^(?:v14 latest|14\.\d+\.\d+\.\d+)\z') {
+        return "$($Package.name)|$($Package.arch)|$($Package.version)"
+    }
+    return "$($Package.name)|$($Package.arch)"
+}
+
+function Test-ConfirmedSoftwareRetirement {
+    param([object]$Package, [hashtable]$CandidateSlots)
+
+    if (Get-SoftwareHostExclusionReason $Package.name $Package.arch $script:NativeArch) { return $true }
+    if ($Package.name -in $script:SoftwareApplications -and
+        -not (Test-ResolverArchitecture $Package.arch 'Application')) { return $true }
+    if ($Package.name -cmatch '^\.NET (?:SDK|Desktop Runtime) (\d+\.0)\z') {
+        $channel = $Matches[1]
+        return (-not $IncludeLegacy -and $channel -in $script:RetiredDotNetChannels) -or
+            $script:UnsupportedDotNetPackages.ContainsKey((Get-SoftwareReleaseSlot $Package))
+    }
+    if ($Package.name -ceq 'PowerShell' -and $Package.version -match '^(7\.\d+)\.\d+\z') {
+        return $Matches[1] -in $script:RetiredPowerShellChannels
+    }
+    if ($Package.name -ceq 'Microsoft Visual C++ Redistributable' -and -not $IncludeLegacy -and
+        (Get-SoftwareField $Package 'hash_origin') -ceq 'catalog') {
+        $slot = Get-SoftwareReleaseSlot $Package
+        return $CandidateSlots.ContainsKey($slot)
+    }
+    return $false
+}
+
+function Get-ResolvedSoftwareContinuityProblems {
+    param([object[]]$Stock, [object[]]$Previous, [object[]]$Candidate, [string[]]$AcceptReleaseReissue)
+
+    $slots = @{}
+    $enabled = @{}
+    foreach ($row in $Candidate) {
+        $slot = Get-SoftwareReleaseSlot $row
+        $slots[$slot] = $true
+        if ($row.install) {
+            if ($enabled.ContainsKey($slot)) {
+                throw "Duplicate active release slot '$slot' in the candidate ($($enabled[$slot].id) and $($row.id))."
+            }
+            $enabled[$slot] = $row
+        }
+    }
+
+    $previousVersions = @{}
+    $references = @(foreach ($row in $Previous | Where-Object install) {
+        $slot = Get-SoftwareReleaseSlot $row
+        $version = Get-ComparableSoftwareVersion $row.version
+        $identity = if ($version) { [string]$version } else { $row.version }
+        if (-not $previousVersions.ContainsKey($slot)) { $previousVersions[$slot] = @{} }
+        $previousVersions[$slot][$identity] = $true
+        [pscustomobject]@{ Package = $row; Version = $version; Stock = $false }
+    })
+    $references += @(foreach ($row in $Stock | Where-Object install) {
+        [pscustomobject]@{ Package = $row; Version = (Get-ComparableSoftwareVersion $row.version); Stock = $true }
+    })
+    foreach ($reference in $references) {
+        $row = $reference.Package
+        $slot = Get-SoftwareReleaseSlot $row
+        $hasPrevious = $previousVersions.ContainsKey($slot)
+        if (-not $enabled.ContainsKey($slot)) {
+            if (-not (Test-ConfirmedSoftwareRetirement $row $slots)) {
+                $required = $row.arch -ceq $script:NativeArch -and $row.name -cmatch '^\.NET (?:SDK|Desktop Runtime) (\d+\.0)\z' -and
+                    $Matches[1] -in $script:RequiredDotNetChannels
+                [pscustomobject]@{
+                    OptionalOmission = $reference.Stock -and -not $required
+                    Message = "$($row.id) is missing or disabled without a confirmed reason."
+                }
+            }
+            continue
+        }
+        $next = $enabled[$slot]
+        $before = $reference.Version
+        $after = Get-ComparableSoftwareVersion $next.version
+        if ($before -and $after -and $after -lt $before) {
+            [pscustomobject]@{ OptionalOmission = $false; Message = "$($row.id) would be downgraded from $before to $after." }
+            continue
+        }
+        if ($row.version -cne $next.version -and -not ($before -and $after -and $before -eq $after)) { continue }
+        $identity = if ($after) { [string]$after } else { $next.version }
+        if ($reference.Stock -and $hasPrevious -and $previousVersions[$slot].ContainsKey($identity)) { continue }
+
+        $changed = @(Get-SoftwareDigests $row | Where-Object { $_.Hash -ine (Get-SoftwareField $next "expected_$($_.Algorithm.ToLowerInvariant())") })
+        if (-not $changed.Count) { continue }
+        $digests = @(Get-SoftwareDigests $next | ForEach-Object { "$($_.Algorithm.ToLowerInvariant()):$($_.Hash.ToLowerInvariant())" })
+        $confirmation = "$($next.id)=$($digests -join ',')"
+        if ($confirmation -notin $AcceptReleaseReissue) {
+            [pscustomobject]@{
+                OptionalOmission = $false
+                Message = "$($next.id) has different checksums for the same release. After verifying the reissue, use -AcceptReleaseReissue '$confirmation'."
+            }
+        }
+    }
+}
+
+function Get-ComparableSoftwareVersion {
+    param([string]$Version)
+
+    # Adoptium encodes its patch and build in the numeric SemVer build field.
+    return ($Version -replace '^(\d+\.\d+\.\d+)\+(\d+)(?:\.0\.LTS)?\z', '$1.$2') -as [version]
+}
+
+if ($MyInvocation.InvocationName -eq '.') { return }
+
+$script:ResolveLogReady = $false
+$script:RequiredResolverErrors = [Collections.Generic.List[string]]::new()
 try {
-    Initialize-Script
-    $packages = Resolve-AllPackages
-    Write-SoftwareYaml -Packages $packages -Path $OutputPath
-    Write-Log -Level OK -Message "Wrote $($packages.Count) package entries to $OutputPath"
-    Write-Summary -Packages $packages
-}
-catch {
-    Write-Log -Level ERROR -Message $_.Exception.Message
-    throw
+    $script:NativeArch = Get-SoftwareArchitecture
+    if (-not $OutputPath) { $OutputPath = Join-Path $PSScriptRoot 'software.yaml' }
+    if (-not $DownloadRoot) { $DownloadRoot = Join-Path $PSScriptRoot '.download' }
+    if (-not $LogPath) { $LogPath = Join-Path $PSScriptRoot ('.logs/resolve-{0:yyyyMMdd-HHmmss}-{1}.log' -f (Get-Date), $PID) }
+    $OutputPath = Get-SoftwareFullPath $OutputPath
+    $DownloadRoot = Get-SoftwareFullPath $DownloadRoot
+    $LogPath = Get-SoftwareFullPath $LogPath
+    Confirm-SoftwareLogPath -LogPath $LogPath -ManifestPath $OutputPath
+    $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($LogPath))
+    $script:ResolveLogReady = $true
+
+    $packages = @(Resolve-AllPackages)
+    foreach ($package in $packages | Where-Object { -not $_.install }) {
+        Write-ResolveLog SKIPPED "$($package.id): $($package.warning)"
+    }
+    Publish-ResolvedSoftwareManifest -Packages $packages -Path $OutputPath -AllowPartial:$AllowPartial -AcceptReleaseReissue $AcceptReleaseReissue
+    $enabledCount = @($packages | Where-Object install).Count
+    Write-ResolveLog OK "Wrote $enabledCount enabled packages and $($packages.Count - $enabledCount) skipped entries to $OutputPath."
+    exit 0
+} catch {
+    Write-ResolveLog ERROR $_.Exception.Message
+    exit 1
 }

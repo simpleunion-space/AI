@@ -1,0 +1,13 @@
+**
+!ai-agents-test/
+ai-agents-test/**
+!ai-agents-test/Dockerfile
+!ai-agents-test/debian.sources
+!ai-agents-test/package.json
+!ai-agents-test/package-lock.json
+!ai-agents-test/scripts/
+ai-agents-test/scripts/**
+!ai-agents-test/scripts/*.mjs
+!ansible-setup/
+ansible-setup/**
+!ansible-setup/requirements.txt

@@ -12,57 +12,73 @@
   ],
   "providers": [
     {
-      "id": "openrouter",
-      "display_name": "OpenRouter",
-      "type": "openrouter",
-      "enabled": true,
-      "api_key_env": "OPENROUTER_API_KEY",
-      "models": [
-        { "id": "qwen/qwen3-coder-plus", "target_id": "qwen-qwen3-coder-plus" },
-        { "id": "deepseek/deepseek-v4-pro-0813", "target_id": "deepseek-deepseek-v4-pro-0813" },
-        { "id": "z-ai/glm-5.3", "target_id": "zai-glm-5-3" },
-        { "id": "moonshotai/kimi-k3", "target_id": "kimi-kimi-k3" },
-        { "id": "openai/gpt-5.6-sol", "target_id": "openai-gpt-5-6-sol" },
-        { "id": "anthropic/claude-sonnet-4.6", "target_id": "anthropic-claude-sonnet-4-6" }
-      ]
-    },
-    {
-      "id": "openai-compatible",
-      "display_name": "OpenAI Compatible",
+      "id": "routerai",
+      "display_name": "RouterAI",
       "type": "openai-compatible",
-      "enabled": false,
-      "base_url_env": "OPENAI_COMPATIBLE_BASE_URL",
-      "api_key_env": "OPENAI_COMPATIBLE_API_KEY",
-      "models": []
-    },
-    {
-      "id": "anthropic-compatible",
-      "display_name": "Anthropic Compatible",
-      "type": "anthropic-compatible",
-      "enabled": false,
-      "base_url_env": "ANTHROPIC_COMPATIBLE_BASE_URL",
-      "api_key_env": "ANTHROPIC_COMPATIBLE_API_KEY",
-      "models": []
+      "enabled": true,
+      "api_key_env": "ROUTERAI_API_KEY",
+      "base_url": "https://routerai.ru/api/v1",
+      "preflight_token_field": "max_completion_tokens",
+      "models": [
+        {
+          "id": "anthropic/claude-haiku-5.5", "target_id": "anthropic-claude-haiku-5-5",
+          "context_window": 1000000, "max_output_tokens": 8192,
+          "route": { "tag": "anthropic", "context_window": 1000000, "max_prompt_tokens": null, "max_completion_tokens": 128000 }
+        },
+        {
+          "id": "openai/gpt-6-luna", "target_id": "openai-gpt-6-luna",
+          "context_window": 1000000, "max_output_tokens": 8192,
+          "route": { "tag": "openai", "context_window": 1050000, "max_prompt_tokens": 922000, "max_completion_tokens": 128000 }
+        },
+        {
+          "id": "qwen/qwen3.8-omni-flash", "target_id": "qwen-qwen3-8-omni-flash",
+          "context_window": 1000000, "max_output_tokens": 8192,
+          "route": { "tag": "alibaba", "context_window": 1000000, "max_prompt_tokens": 983616, "max_completion_tokens": 131072 }
+        },
+        {
+          "id": "qwen/qwen3.8-27b", "target_id": "qwen-qwen3-8-27b",
+          "context_window": 1000000, "max_output_tokens": 8192,
+          "route": { "tag": "deepinfra", "context_window": 262144, "max_prompt_tokens": null, "max_completion_tokens": 235929 }
+        },
+        {
+          "id": "deepseek/deepseek-v4.1-flash", "target_id": "deepseek-deepseek-v4-1-flash",
+          "context_window": 1000000, "max_output_tokens": 8192,
+          "route": { "tag": "byteplus", "context_window": 1048576, "max_prompt_tokens": null, "max_completion_tokens": 943718 }
+        },
+        {
+          "id": "sber/gigachat-4", "target_id": "sber-gigachat-4",
+          "context_window": 1000000, "max_output_tokens": 8192,
+          "route": { "tag": "cloud-ru", "context_window": 1000000, "max_prompt_tokens": null, "max_completion_tokens": null }
+        },
+        {
+          "id": "sber/gigachat-4-37b", "target_id": "sber-gigachat-4-37b",
+          "context_window": 262000, "max_output_tokens": 8192,
+          "route": { "tag": "cloud-ru", "context_window": 262144, "max_prompt_tokens": null, "max_completion_tokens": null }
+        }
+      ]
     }
   ],
   "runs": [
-    { "cli": "opencode", "provider": "openrouter", "model": "qwen/qwen3-coder-plus" },
-    { "cli": "opencode", "provider": "openrouter", "model": "deepseek/deepseek-v4-pro-0813" },
-    { "cli": "opencode", "provider": "openrouter", "model": "z-ai/glm-5.3" },
-    { "cli": "opencode", "provider": "openrouter", "model": "moonshotai/kimi-k3" },
-    { "cli": "opencode", "provider": "openrouter", "model": "openai/gpt-5.6-sol" },
-    { "cli": "opencode", "provider": "openrouter", "model": "anthropic/claude-sonnet-4.6" },
-    { "cli": "crush", "provider": "openrouter", "model": "qwen/qwen3-coder-plus" },
-    { "cli": "crush", "provider": "openrouter", "model": "deepseek/deepseek-v4-pro-0813" },
-    { "cli": "crush", "provider": "openrouter", "model": "z-ai/glm-5.3" },
-    { "cli": "crush", "provider": "openrouter", "model": "moonshotai/kimi-k3" },
-    { "cli": "crush", "provider": "openrouter", "model": "openai/gpt-5.6-sol" },
-    { "cli": "crush", "provider": "openrouter", "model": "anthropic/claude-sonnet-4.6" },
-    { "cli": "kilo", "provider": "openrouter", "model": "qwen/qwen3-coder-plus" },
-    { "cli": "kilo", "provider": "openrouter", "model": "deepseek/deepseek-v4-pro-0813" },
-    { "cli": "kilo", "provider": "openrouter", "model": "z-ai/glm-5.3" },
-    { "cli": "kilo", "provider": "openrouter", "model": "moonshotai/kimi-k3" },
-    { "cli": "kilo", "provider": "openrouter", "model": "openai/gpt-5.6-sol" },
-    { "cli": "kilo", "provider": "openrouter", "model": "anthropic/claude-sonnet-4.6" }
+    { "cli": "opencode", "provider": "routerai", "model": "anthropic/claude-haiku-5.5" },
+    { "cli": "opencode", "provider": "routerai", "model": "openai/gpt-6-luna" },
+    { "cli": "opencode", "provider": "routerai", "model": "qwen/qwen3.8-omni-flash" },
+    { "cli": "opencode", "provider": "routerai", "model": "qwen/qwen3.8-27b" },
+    { "cli": "opencode", "provider": "routerai", "model": "deepseek/deepseek-v4.1-flash" },
+    { "cli": "opencode", "provider": "routerai", "model": "sber/gigachat-4" },
+    { "cli": "opencode", "provider": "routerai", "model": "sber/gigachat-4-37b" },
+    { "cli": "crush", "provider": "routerai", "model": "anthropic/claude-haiku-5.5" },
+    { "cli": "crush", "provider": "routerai", "model": "openai/gpt-6-luna" },
+    { "cli": "crush", "provider": "routerai", "model": "qwen/qwen3.8-omni-flash" },
+    { "cli": "crush", "provider": "routerai", "model": "qwen/qwen3.8-27b" },
+    { "cli": "crush", "provider": "routerai", "model": "deepseek/deepseek-v4.1-flash" },
+    { "cli": "crush", "provider": "routerai", "model": "sber/gigachat-4" },
+    { "cli": "crush", "provider": "routerai", "model": "sber/gigachat-4-37b" },
+    { "cli": "kilo", "provider": "routerai", "model": "anthropic/claude-haiku-5.5" },
+    { "cli": "kilo", "provider": "routerai", "model": "openai/gpt-6-luna" },
+    { "cli": "kilo", "provider": "routerai", "model": "qwen/qwen3.8-omni-flash" },
+    { "cli": "kilo", "provider": "routerai", "model": "qwen/qwen3.8-27b" },
+    { "cli": "kilo", "provider": "routerai", "model": "deepseek/deepseek-v4.1-flash" },
+    { "cli": "kilo", "provider": "routerai", "model": "sber/gigachat-4" },
+    { "cli": "kilo", "provider": "routerai", "model": "sber/gigachat-4-37b" }
   ]
 }

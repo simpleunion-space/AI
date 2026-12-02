@@ -1,0 +1,4 @@
+---
+accounts_state_dir: /var/lib/ansible-setup
+accounts_state_file: "{{ accounts_state_dir }}/accounts.json"
+accounts_sudo_file: /etc/sudoers.d/ansible-setup-managed

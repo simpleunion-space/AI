@@ -1,251 +1,331 @@
 #!/usr/bin/env node
 
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import { spawn } from "node:child_process";
-import { getRuns, loadBenchmarkConfig } from "./benchmark-config.mjs";
-import { commandFor, requiredEnvironmentNames, writeCliConfiguration } from "./cli-adapters.mjs";
-import { writeReport } from "./generate-report.mjs";
+import { createHash, randomUUID } from "node:crypto";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { parseArgs } from "node:util";
+import { loadBenchmarkConfig } from "./benchmark-config.mjs";
+import { cliTokenLimits, normalizeBaseUrl, requiredEnvironmentNames } from "./cli-adapters.mjs";
+import { makeRedactor, readWorkspace, saveWorkspace } from "./artifacts.mjs";
+import { createDockerClient } from "./docker.mjs";
+import { renderReport } from "./generate-report.mjs";
+import { atomicWrite, initializeOutputStaging, removeOutputStaging, writeJson } from "./persistence.mjs";
 
-const configPath = process.env.BENCHMARK_CONFIG_PATH || "/input/benchmark.json";
-const taskPath = process.env.BENCHMARK_TASK_PATH || "/input/task.md";
-const resultsRoot = process.env.BENCHMARK_RESULTS_ROOT || "/output";
-const preflightPrompt = "Reply with exactly OK. Do not create, modify, inspect, or execute files or commands.";
+const moduleRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const repositoryRoot = path.dirname(moduleRoot);
+const temporaryBase = path.join(repositoryRoot, ".tmp/ai-agents-test");
+const MAX_TASK_BYTES = 64 * 1024;
 
-function isoNow() {
-  return new Date().toISOString();
-}
-
-function log(level, message) {
-  console.log(`${isoNow()} [${level}] ${message}`);
-}
-
-function writeJson(filePath, value) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, `${JSON.stringify(value, null, 2)}\n`, "utf8");
-}
-
-function cleanResults() {
-  fs.mkdirSync(resultsRoot, { recursive: true });
-  for (const entry of fs.readdirSync(resultsRoot, { withFileTypes: true })) {
-    if (entry.name === "README.md") continue;
-    fs.rmSync(path.join(resultsRoot, entry.name), { recursive: true, force: true });
-  }
-}
-
-function relativeResultPath(target) {
-  return path.posix.join(target.cli.id, target.provider.id, target.model.targetId);
-}
-
-function publicRun(target) {
+function publicTarget(target, index, redact) {
   return {
-    id: target.id,
-    cli_id: target.cli.id,
-    cli_name: target.cli.displayName,
-    provider_id: target.provider.id,
-    provider_name: target.provider.displayName,
+    id: String(index + 1).padStart(3, "0"),
+    cli: target.cli.id,
+    cli_name: redact(target.cli.displayName),
+    provider: redact(target.provider.id),
+    provider_name: redact(target.provider.displayName),
     provider_type: target.provider.type,
-    model: target.model.id,
-    model_target_id: target.model.targetId,
-    result_directory: relativeResultPath(target)
+    model: redact(target.model.id),
+    model_target_id: redact(target.model.targetId),
+    route: target.model.route ? { ...target.model.route, tag: redact(target.model.route.tag) } : null,
+    preflight_model_aliases: target.model.preflightModelAliases.map(redact),
+    context_window: target.model.contextWindow,
+    max_output_tokens: target.model.maxOutputTokens,
+    cli_token_limits: cliTokenLimits(target),
+    preflight: null,
+    execution: null
   };
 }
 
-function redact(value, secrets) {
-  let redacted = String(value ?? "");
-  for (const secret of secrets) {
-    if (secret && secret.length >= 4) redacted = redacted.split(secret).join("***");
-  }
-  return redacted;
+function providerEnvironment(provider, env) {
+  const names = requiredEnvironmentNames(provider);
+  if (names.some((name) => !env[name]?.trim())) return null;
+  return Object.fromEntries(names.map((name) => [name, env[name]]));
 }
 
-function runCommand(command, args, options) {
-  const { cwd, env, timeoutMs, secrets } = options;
-  return new Promise((resolve) => {
-    let output = "";
-    let timedOut = false;
-    let child;
-    try {
-      child = spawn(command, args, { cwd, env, shell: false, stdio: ["ignore", "pipe", "pipe"] });
-    } catch (error) {
-      resolve({ exitCode: 127, timedOut: false, output: redact(error.message, secrets) });
-      return;
-    }
-    child.stdout.on("data", (chunk) => { output += chunk; });
-    child.stderr.on("data", (chunk) => { output += chunk; });
-    child.on("error", (error) => { output += `${error.message}\n`; });
-    const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill("SIGTERM");
-      setTimeout(() => child.kill("SIGKILL"), 5000).unref();
-    }, timeoutMs);
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      resolve({ exitCode: code ?? 1, timedOut, output: redact(output, secrets) });
-    });
-  });
-}
-
-function buildChildEnvironment(target, homePath, credentialNames) {
-  const env = { ...process.env };
-  for (const name of credentialNames) delete env[name];
-  for (const name of requiredEnvironmentNames(target.provider)) env[name] = process.env[name] || "";
-  env.HOME = homePath;
-  env.XDG_CONFIG_HOME = path.join(homePath, ".config");
-  env.XDG_CACHE_HOME = path.join(homePath, ".cache");
-  env.XDG_DATA_HOME = path.join(homePath, ".local", "share");
-  return env;
-}
-
-function missingEnvironment(target) {
-  return requiredEnvironmentNames(target.provider).filter((name) => !(process.env[name] || "").trim());
-}
-
-function makeResult(target, phase, startedAt, endedAt, outcome, logPath) {
-  return {
-    ...publicRun(target),
-    phase,
-    started_at: startedAt,
-    ended_at: endedAt,
-    duration_seconds: Math.max(0, (Date.parse(endedAt) - Date.parse(startedAt)) / 1000),
-    exit_code: outcome.exitCode,
-    timed_out: outcome.timedOut,
-    log_path: logPath
-  };
-}
-
-async function execute(target, prompt, phase, config, credentialNames) {
-  const missing = missingEnvironment(target);
-  if (missing.length > 0) {
-    return { exitCode: 78, timedOut: false, output: `Required environment variables are not set: ${missing.join(", ")}\n` };
-  }
-
-  const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), `ai-agents-test-${phase}-`));
-  const homePath = path.join(temporaryRoot, "home");
-  const workspacePath = path.join(temporaryRoot, "workspace");
-  fs.mkdirSync(homePath, { recursive: true });
-  fs.mkdirSync(workspacePath, { recursive: true });
+function readTask(taskPath) {
+  let file;
+  const buffer = Buffer.alloc(MAX_TASK_BYTES + 1);
+  let length = 0;
   try {
-    writeCliConfiguration(target, homePath);
-    const invocation = commandFor(target, prompt);
-    const outcome = await runCommand(invocation.command, invocation.args, {
-      cwd: workspacePath,
-      env: buildChildEnvironment(target, homePath, credentialNames),
-      timeoutMs: config.execution.commandTimeoutSeconds * 1000,
-      secrets: credentialNames.map((name) => process.env[name] || "")
-    });
-    return { ...outcome, workspacePath };
+    if (!fs.statSync(taskPath).isFile()) throw new Error("Not a regular file");
+    file = fs.openSync(taskPath, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+    if (!fs.fstatSync(file).isFile()) throw new Error("Not a regular file");
+    while (length < buffer.length) {
+      const count = fs.readSync(file, buffer, length, buffer.length - length, null);
+      if (count === 0) break;
+      length += count;
+    }
+  } catch {
+    throw new Error("Task must be a readable regular file");
   } finally {
-    if (phase === "preflight") fs.rmSync(temporaryRoot, { recursive: true, force: true });
+    if (file !== undefined) fs.closeSync(file);
+  }
+  const task = buffer.subarray(0, length);
+  try {
+    if (length <= MAX_TASK_BYTES && !task.includes(0)
+        && new TextDecoder("utf-8", { fatal: true }).decode(task).trim()) return task;
+  } catch {
+    // A fatal UTF-8 decode failure uses the same diagnostic as other invalid task contents.
+  }
+  throw new Error("Task must be non-empty UTF-8 of at most 64 KiB without NUL");
+}
+
+function logText(result, redact) {
+  return redact(Buffer.concat([result.stdout, Buffer.from("\n"), result.stderr]).toString("utf8"));
+}
+
+function baseUrlRedactions(value) {
+  const base = value.trim().replace(/\/+$/, "");
+  try {
+    const canonical = normalizeBaseUrl(value);
+    return [value, base, base.replace(/\/v1$/, ""), canonical, canonical.replace(/\/v1$/, "")];
+  } catch {
+    return [value, base, base.replace(/\/v1$/, "")];
   }
 }
 
-function persistWorkspace(outcome, target) {
-  if (!outcome.workspacePath) return;
-  const destination = path.join(resultsRoot, relativeResultPath(target), "workspace");
-  fs.mkdirSync(path.dirname(destination), { recursive: true });
-  fs.cpSync(outcome.workspacePath, destination, { recursive: true, force: true });
-  fs.rmSync(path.dirname(outcome.workspacePath), { recursive: true, force: true });
+async function checkpoint(output, run, staging) {
+  await writeJson(path.join(output, "run.json"), run, staging);
+  try {
+    await atomicWrite(path.join(output, "report.md"),
+      renderReport(run, (artifact) => fs.existsSync(path.join(output, artifact))), staging);
+    return true;
+  } catch {
+    // Keep run.json authoritative if the Markdown view cannot be refreshed.
+    return false;
+  }
 }
 
-async function toolVersion(command, args) {
-  const result = await runCommand(command, args, {
-    cwd: process.cwd(),
-    env: process.env,
-    timeoutMs: 30000,
-    secrets: []
+function preflightIdentity(stdout) {
+  try {
+    const data = JSON.parse(stdout.toString("utf8"));
+    if (data?.status === "ok" && ["verified", "unverified"].includes(data.model_identity)) {
+      return data.model_identity;
+    }
+  } catch {
+    // The pinned worker communicates success as one JSON object.
+  }
+  return null;
+}
+
+function runtimeEnvironment(stdout, redact) {
+  const { platform, architecture, node, npm, ansible_controller, debian_packages, debian_snapshots } = JSON.parse(stdout.toString("utf8"));
+  return {
+    platform: redact(platform), architecture: redact(architecture), node: redact(node), npm: redact(npm),
+    ansible_controller: ansible_controller?.map(redact) ?? null,
+    debian_packages: debian_packages.map(redact), debian_snapshots: debian_snapshots.map(redact)
+  };
+}
+
+export async function runBenchmark({
+  configPath, taskPath, resultsPath, image, network = "bridge", env = process.env, signal, allowPartial = false,
+  docker = createDockerClient({ cwd: moduleRoot, env, signal, network })
+}) {
+  fs.mkdirSync(temporaryBase, { recursive: true });
+  const runId = `${new Date().toISOString().replaceAll(":", "-")}-${randomUUID()}`;
+  const output = path.join(resultsPath, runId);
+  fs.mkdirSync(resultsPath, { recursive: true });
+  fs.mkdirSync(output, { mode: 0o700 });
+  let temporary;
+  let staging;
+  let reportAvailable = false;
+  const run = {
+    schema_version: 2, id: runId, started_at: new Date().toISOString(),
+    finished_at: null, status: "running", phase: "setup", allow_partial: allowPartial, tool_versions: {}, runs: []
+  };
+  const environmentRedactions = Object.entries(env).flatMap(([name, value]) => {
+    if (/_API_KEY$/i.test(name)) return [value];
+    return /_BASE_URL$/i.test(name) ? baseUrlRedactions(value) : [];
   });
-  return result.exitCode === 0 ? result.output.trim() : `unavailable: ${result.output.trim()}`;
+  let redact = makeRedactor(environmentRedactions);
+  try {
+    staging = await initializeOutputStaging(output, temporaryBase, (directory) => checkpoint(output, run, directory));
+    temporary = fs.mkdtempSync(path.join(temporaryBase, "run-"));
+    const config = loadBenchmarkConfig(configPath);
+    const staticUrls = config.providers.flatMap(({ baseUrl }) => baseUrl ? baseUrlRedactions(baseUrl) : []);
+    redact = makeRedactor([...environmentRedactions, ...staticUrls]);
+    const targets = config.runs;
+    run.runs = targets.map((target, index) => publicTarget(target, index, redact));
+    const task = readTask(taskPath);
+    const taskSnapshot = path.join(temporary, "task.md");
+    if (/[,"\r\n]/.test(taskSnapshot)) throw new Error("Task storage path contains unsupported Docker mount characters");
+    fs.writeFileSync(taskSnapshot, task, { mode: 0o600, flag: "wx" });
+    const timeoutMs = config.execution.commandTimeoutSeconds * 1000;
+    await writeJson(path.join(output, "benchmark-config.snapshot.json"), {
+      schema_version: 2, task_file: redact(path.basename(taskPath)),
+      task_source: path.resolve(taskPath) === path.join(moduleRoot, config.taskFile) ? "default" : "override",
+      task_sha256: createHash("sha256").update(task).digest("hex"),
+      execution: { max_parallel: 1, command_timeout_seconds: config.execution.commandTimeoutSeconds, allow_partial: allowPartial },
+      runs: run.runs.map(({ preflight, execution, ...target }) => target)
+    }, staging);
+
+    if (targets.some(({ provider }) => providerEnvironment(provider, env))) {
+      await docker.verifyLocalEngine();
+      let imageId;
+      if (!image) {
+        const iidFile = path.join(temporary, "benchmark.iid");
+        const build = await docker.execute(["build", "--iidfile", iidFile, "-f", path.join(moduleRoot, "Dockerfile"), repositoryRoot], {
+          timeoutMs: 600000
+        });
+        await atomicWrite(path.join(output, "build.log"), logText(build, redact), staging);
+        if (build.status !== "passed") throw new Error("Could not build benchmark image (see build.log)");
+        if (fs.existsSync(iidFile)) imageId = fs.readFileSync(iidFile, "utf8").trim();
+      } else {
+        const inspected = await docker.execute(["image", "inspect", "--format", "{{.Id}}", "--", image]);
+        if (inspected.status === "passed") imageId = inspected.stdout.toString("utf8").trim();
+      }
+      if (!/^sha256:[a-f0-9]{64}$/.test(imageId ?? "")) {
+        throw new Error("Benchmark image is unavailable");
+      }
+      run.image_id = imageId;
+      const runtime = await docker.runWorker({ image: imageId, phase: "runtime", timeoutMs: 30000 });
+      if (runtime.cleanupError) throw new Error(`Could not remove runtime container: ${runtime.cleanupError}`);
+      // Older user-supplied images may only implement the CLI version phase.
+      if (runtime.status === "passed") run.runtime = runtimeEnvironment(runtime.stdout, redact);
+    }
+
+    async function runPhase(phase, indexes) {
+      run.phase = phase;
+      await checkpoint(output, run, staging);
+      for (const index of indexes) {
+        if (signal?.aborted) return;
+        const target = targets[index];
+        const info = run.runs[index];
+        const relative = `targets/${info.id}`;
+        const destination = path.join(output, relative);
+        fs.mkdirSync(destination, { recursive: true });
+        const startedAt = performance.now();
+        const credentials = providerEnvironment(target.provider, env);
+        let result;
+        if (credentials) {
+          result = await docker.runWorker({
+            image: run.image_id, phase, target, credentials, taskPath: taskSnapshot, timeoutMs,
+            exportWorkspace(archive, remaining) {
+              const files = readWorkspace(archive, redact, remaining);
+              return saveWorkspace(path.join(destination, "workspace"), files, staging, remaining);
+            }
+          });
+        } else {
+          const names = requiredEnvironmentNames(target.provider).filter((name) => !env[name]?.trim());
+          result = { status: "failed", code: 78, stdout: Buffer.alloc(0), stderr: Buffer.from(`Missing environment: ${names.join(", ")}`) };
+        }
+        let status = result.status;
+        const workspacePath = result.workspacePublished ? `${relative}/workspace` : null;
+        let modelIdentity = null;
+        let notes = logText(result, redact);
+        if (phase === "preflight" && status === "passed") {
+          modelIdentity = preflightIdentity(result.stdout);
+          if (!modelIdentity) {
+            status = "failed";
+            notes += "\nPreflight worker did not report OK.\n";
+          }
+        }
+        if (result.exportError) notes += `\nWorkspace export rejected: ${redact(result.exportError)}\n`;
+        if (result.cleanupError) {
+          status = "infrastructure";
+          notes += `\nCould not remove worker container: ${redact(result.cleanupError)}\n`;
+        }
+        const log = `${phase}.log`;
+        await atomicWrite(path.join(destination, log), notes, staging);
+        const resultInfo = {
+          status, exit_code: result.code, duration_seconds: (performance.now() - startedAt) / 1000,
+          timings: result.timings ?? null,
+          log_path: `${relative}/${log}`, workspace_path: workspacePath
+        };
+        if (phase === "preflight") resultInfo.model_identity = modelIdentity;
+        await writeJson(path.join(destination, `${phase}.meta.json`), resultInfo, staging);
+        info[phase] = resultInfo;
+        await checkpoint(output, run, staging);
+        if (result.cleanupError) throw new Error("Could not remove worker container. See the target log.");
+      }
+    }
+
+    const indexes = Array.from(targets.keys());
+    await runPhase("preflight", indexes);
+    if (signal?.aborted) {
+      run.status = "cancelled";
+    } else {
+      const ready = new Set(indexes.filter((index) => run.runs[index].preflight?.status === "passed"));
+      const preflightAccepted = ready.size === targets.length;
+      const unavailable = new Set();
+      if (preflightAccepted || allowPartial) {
+        run.phase = "versions";
+        await checkpoint(output, run, staging);
+        for (const cli of new Set([...ready].map((index) => targets[index].cli.id))) {
+          if (signal?.aborted) break;
+          const version = await docker.runWorker({ image: run.image_id, phase: "version", cli, timeoutMs: 30000 });
+          if (version.cleanupError) throw new Error("Could not remove " + cli + " version container: " + version.cleanupError);
+          const description = logText(version, redact).trim();
+          if (version.status === "passed" && description) {
+            run.tool_versions[cli] = description;
+          } else {
+            unavailable.add(cli);
+            run.tool_version_errors ??= {};
+            run.tool_version_errors[cli] = { status: version.status, exit_code: version.code, detail: description };
+          }
+        }
+      }
+      const allReady = preflightAccepted && unavailable.size === 0;
+      const eligible = allReady || allowPartial
+        ? new Set([...ready].filter((index) => !unavailable.has(targets[index].cli.id)))
+        : new Set();
+      for (const index of indexes) {
+        if (!eligible.has(index)) {
+          const reason = !ready.has(index) ? "preflight_failed"
+            : unavailable.has(targets[index].cli.id) ? "cli_version_failed"
+            : !preflightAccepted ? "matrix_preflight_failed" : "matrix_cli_version_failed";
+          run.runs[index].execution = { status: "skipped", reason };
+        }
+      }
+      if (eligible.size > 0) await runPhase("execution", eligible);
+      const successful = eligible.size > 0 && [...eligible].every((index) => run.runs[index].execution?.status === "passed");
+      run.status = signal?.aborted ? "cancelled" : successful ? (allReady ? "passed" : "partial") : "failed";
+    }
+  } catch (error) {
+    if (!staging) throw error;
+    run.status = signal?.aborted ? "cancelled" : "infrastructure";
+    run.error = redact(error.message);
+  } finally {
+    run.finished_at = new Date().toISOString();
+    try {
+      if (staging) reportAvailable = await checkpoint(output, run, staging);
+    } finally {
+      if (temporary) fs.rmSync(temporary, { recursive: true, force: true });
+      if (staging) removeOutputStaging(output, staging);
+    }
+  }
+  return { exitCode: run.status === "passed" ? 0 : 1, output, reportAvailable };
 }
 
 async function main() {
-  const config = loadBenchmarkConfig(configPath);
-  const runs = getRuns(config);
-  if (!fs.existsSync(taskPath)) throw new Error(`Task file not found: ${taskPath}`);
-  const taskText = fs.readFileSync(taskPath, "utf8");
-  if (!taskText.trim()) throw new Error(`Task file is empty: ${taskPath}`);
-
-  cleanResults();
-  const credentialNames = [...new Set(config.providers.flatMap((provider) => requiredEnvironmentNames(provider)))];
-  const run = {
-    started_at: isoNow(),
-    finished_at: null,
-    status: "running",
-    phase: "preflight",
-    task_file: config.taskFile,
-    execution: { max_parallel: 1, command_timeout_seconds: config.execution.commandTimeoutSeconds },
-    runs: runs.map(publicRun),
-    preflight: {},
-    executions: {}
-  };
-
-  writeJson(path.join(resultsRoot, "benchmark-config.snapshot.json"), JSON.parse(fs.readFileSync(configPath, "utf8")));
-  writeJson(path.join(resultsRoot, "run.json"), run);
-  writeJson(path.join(resultsRoot, "_run-info.json"), {
-    run_date: run.started_at,
-    container: { platform: process.platform, node: process.version, uid: process.getuid?.() ?? null },
-    tool_versions: {
-      opencode: await toolVersion("opencode", ["--version"]),
-      crush: await toolVersion("crush", ["--version"]),
-      kilo: await toolVersion("kilo", ["--version"]),
-      ansible_playbook: await toolVersion("ansible-playbook", ["--version"])
-    },
-    runs: run.runs
+  const { values } = parseArgs({
+    options: {
+      config: { type: "string" }, task: { type: "string" }, results: { type: "string" },
+      image: { type: "string" }, network: { type: "string" },
+      "allow-partial": { type: "boolean" }, help: { type: "boolean", short: "h" }
+    }
   });
-
-  log("INFO", `Starting sequential preflight for ${runs.length} configured runs`);
-  for (const target of runs) {
-    const startedAt = isoNow();
-    const outcome = await execute(target, preflightPrompt, "preflight", config, credentialNames);
-    const endedAt = isoNow();
-    const logPath = path.join(relativeResultPath(target), "preflight.log");
-    const result = makeResult(target, "preflight", startedAt, endedAt, outcome, logPath);
-    const absoluteDirectory = path.join(resultsRoot, relativeResultPath(target));
-    fs.mkdirSync(absoluteDirectory, { recursive: true });
-    fs.writeFileSync(path.join(resultsRoot, logPath), outcome.output, "utf8");
-    writeJson(path.join(absoluteDirectory, "preflight.meta.json"), result);
-    run.preflight[target.id] = result;
-    log(result.exit_code === 0 ? "OK" : "ERROR", `[${target.id}] preflight exit ${result.exit_code}`);
-  }
-
-  if (Object.values(run.preflight).some((result) => result.exit_code !== 0)) {
-    run.phase = "preflight_failed";
-    run.status = "failed";
-    run.finished_at = isoNow();
-    writeJson(path.join(resultsRoot, "run.json"), run);
-    writeReport(resultsRoot, run);
-    log("ERROR", "Preflight failed; the task was not sent to any model");
-    process.exitCode = 1;
+  if (values.help) {
+    console.log("node scripts/run-benchmark.mjs [--config FILE] [--task FILE] [--results DIR] [--allow-partial] [--image IMAGE] [--network NETWORK]");
     return;
   }
-
-  run.phase = "execution";
-  log("INFO", "Preflight passed; starting sequential task execution");
-  for (const target of runs) {
-    const startedAt = isoNow();
-    const outcome = await execute(target, taskText, "execution", config, credentialNames);
-    const endedAt = isoNow();
-    const logPath = path.join(relativeResultPath(target), "execution.log");
-    const result = makeResult(target, "execution", startedAt, endedAt, outcome, logPath);
-    const absoluteDirectory = path.join(resultsRoot, relativeResultPath(target));
-    fs.mkdirSync(absoluteDirectory, { recursive: true });
-    fs.writeFileSync(path.join(resultsRoot, logPath), outcome.output, "utf8");
-    persistWorkspace(outcome, target);
-    writeJson(path.join(absoluteDirectory, "execution.meta.json"), result);
-    run.executions[target.id] = result;
-    log(result.exit_code === 0 ? "OK" : "ERROR", `[${target.id}] execution exit ${result.exit_code}`);
-  }
-
-  run.phase = "completed";
-  run.status = Object.values(run.executions).every((result) => result.exit_code === 0) ? "passed" : "failed";
-  run.finished_at = isoNow();
-  writeJson(path.join(resultsRoot, "run.json"), run);
-  writeReport(resultsRoot, run);
-  if (run.status !== "passed") process.exitCode = 1;
+  const abort = new AbortController();
+  for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => abort.abort());
+  const result = await runBenchmark({
+    configPath: path.resolve(values.config ?? path.join(moduleRoot, "benchmark.json")),
+    taskPath: path.resolve(values.task ?? path.join(moduleRoot, "task.md")),
+    resultsPath: path.resolve(values.results ?? path.join(moduleRoot, "results")),
+    image: values.image, network: values.network, signal: abort.signal, allowPartial: values["allow-partial"]
+  });
+  if (result.reportAvailable) console.log(`Benchmark report: ${path.join(result.output, "report.md")}`);
+  else console.log(`Benchmark data (report.md could not be refreshed): ${path.join(result.output, "run.json")}`);
+  process.exitCode = result.exitCode;
 }
 
-main().catch((error) => {
-  console.error(`Benchmark infrastructure error: ${error.stack || error.message}`);
-  process.exitCode = 1;
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch(() => {
+    console.error("Could not initialize benchmark. Check command arguments and access to output folders.");
+    process.exitCode = 1;
+  });
+}

@@ -1,0 +1,13 @@
+---
+all:
+  hosts:
+    localhost:
+      ansible_connection: local
+      ansible_python_interpreter: /usr/bin/python3
+  vars:
+    fixture_accounts:
+      - {name: storage, id: 20000, shell: /bin/bash, sudo_access: none}
+      - {name: service, id: 10000, shell: /bin/bash, sudo_access: none}
+      - {name: setup, id: 9999, shell: /bin/bash, sudo_access: nopasswd, ssh_key: "ssh-ed25519 AAAAfixtureSetup"}
+      - {name: user, id: 30000, shell: /bin/bash, sudo_access: password, ssh_key: "ssh-ed25519 AAAAfixtureUser"}
+      - {name: user-ai, id: 30001, shell: /bin/bash, sudo_access: nopasswd, ssh_key: "ssh-ed25519 AAAAfixtureUserAi"}

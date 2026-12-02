@@ -1,0 +1,5 @@
+---
+- name: Verify active hostname backend and access under the requested name
+  ansible_setup_system_check:
+    bootstrap_user: "{{ accounts_bootstrap_user.stdout }}"
+    hostname: "{{ account_policy.hostname }}"
